@@ -6,11 +6,12 @@
 // (the same technique the island itself uses).  GDI+ is initialised once by
 // main(); this file never calls GdiplusStartup/GdiplusShutdown.
 //
-// v5.5 layout: a Windows 11 style left navigation pane with four pages
+// Windows 11 style left navigation pane with five pages
 //   "时间与外观" - clock/date/appearance/behaviour + live island preview
 //   "微信与 QQ"  - message notification options
 //   "会议与视频纪要" - recording folder, auto-summary and AI endpoint fields
 //   "屏保与休息" - screensaver timing, postpone/extend and background style
+//   "DDL 提醒" - optional, separate model for deadline extraction
 // The right-hand page is fully custom-painted, including single-line text
 // editors (caret, typing, Backspace/Delete, arrows, Home/End, Ctrl+V/C) for the
 // AI fields because the window has no native child controls.
@@ -87,7 +88,7 @@ constexpr float kNavItemMarginDip = 12.0f;
 constexpr float kNavItemHeightDip = 40.0f;
 constexpr float kNavItemGapDip = 4.0f;
 constexpr float kNavItemsTopDip = 16.0f;
-constexpr int kPageCount = 4;
+constexpr int kPageCount = 5;
 
 // --- Right content page ----------------------------------------------------
 constexpr float kContentPaddingDip = 18.0f;
@@ -221,6 +222,7 @@ enum ControlId
     kIdNavNotify,
     kIdNavMeeting,
     kIdNavScreensaver,
+    kIdNavDeadlines,
 
     kIdUse24Hour,
     kIdShowSeconds,
@@ -948,6 +950,16 @@ void DrawNavIcon(Painter& painter, const RectF& rect, int page, COLORREF color,
             painter.FillRoundRect(RectF(left + index * 3.2f * scale,
                                         baseY - height, 2.0f * scale, height),
                                   1.0f * scale, color);
+        }
+        break;
+    }
+    case 4: // checklist
+    {
+        for (float y : {0.25f, 0.5f, 0.75f})
+        {
+            const float top = rect.Y + y * rect.Height;
+            painter.FillEllipse(RectF(rect.X, top - scale, 2 * scale, 2 * scale), color);
+            painter.Line(PointF(rect.X + 5 * scale, top), PointF(rect.GetRight(), top), color, 1.4f);
         }
         break;
     }
@@ -1749,7 +1761,6 @@ public:
     void Close(bool applyChanges);
     void Repaint();
     void ReloadPending();
-    void ShowAiPage() { SetPage(2); }
 
 private:
     static bool EnsureClass();
@@ -1773,6 +1784,8 @@ private:
     void DrawTimeAppearancePage(Painter& painter);
     void DrawNotificationsPage(Painter& painter);
     void DrawMeetingPage(Painter& painter);
+    void DrawDeadlinePage(Painter& painter);
+    void DrawApiFields(Painter& painter);
     void DrawScreensaverPage(Painter& painter);
     void DrawFooter(Painter& painter);
     void SetPage(int page);
@@ -1805,7 +1818,6 @@ private:
     void BrowseRecordDirectory();
     void OpenRecordingDirectory();
     std::wstring& FieldText(int index);
-    const std::wstring& FieldText(int index) const;
     void FocusTextFieldAtPoint(int index, POINT point);
     void UnfocusTextField();
     void StartCaretTimer();
@@ -1852,7 +1864,7 @@ private:
     int m_focusField = -1;
     int m_caretPos[kTextFieldCount] = {0, 0, 0, 0};
     bool m_caretVisible = true;
-    bool m_showApiKey = true; // keys are visible by default; the eye hides them
+    bool m_showApiKey = false;
 
     // Dirty-rectangle repaint state (device pixels, client coordinates).
     RECT m_dirtyRect = {};
@@ -2548,6 +2560,11 @@ void SettingsWindow::BuildLayout()
         for (int index = 0; index < kTextFieldCount; ++index)
             AddControl(kIdAiBase + index, layout.aiFieldRects[index], true);
     }
+    else if (m_page == 4)
+    {
+        for (int index = 0; index < 3; ++index)
+            AddControl(kIdAiBase + index, layout.aiFieldRects[index], true);
+    }
     else
     {
         // Page 4: screensaver & rest. Everything except the master toggle is
@@ -2628,6 +2645,9 @@ void SettingsWindow::DrawScene(Painter& painter)
     case 3:
         DrawScreensaverPage(painter);
         break;
+    case 4:
+        DrawDeadlinePage(painter);
+        break;
     default:
         break;
     }
@@ -2651,7 +2671,7 @@ void SettingsWindow::DrawNavigation(Painter& painter)
                  palette.panelBorder, 1.0f);
 
     static const wchar_t* const kNavLabels[kPageCount] = {
-        L"时间与外观", L"微信与 QQ", L"会议与视频纪要", L"屏保与休息"};
+        L"时间与外观", L"微信与 QQ", L"会议与视频纪要", L"屏保与休息", L"DDL 提醒"};
     for (int index = 0; index < kPageCount; ++index)
     {
         const RectF& item = layout.navItems[index];
@@ -2700,12 +2720,13 @@ void SettingsWindow::DrawPageHeader(Painter& painter)
         return;
 
     static const wchar_t* const kTitles[kPageCount] = {
-        L"时间与外观", L"微信与 QQ", L"会议与视频纪要", L"屏保与休息"};
+        L"时间与外观", L"微信与 QQ", L"会议与视频纪要", L"屏保与休息", L"DDL 提醒"};
     static const wchar_t* const kSubtitles[kPageCount] = {
         L"时钟、日期、外观与行为",
         L"消息提醒、显示内容与子岛停留时长",
         L"系统音频实时转写与 AI 纪要（OpenAI 兼容接口）",
-        L"全屏屏保、休息提醒与背景样式"};
+        L"全屏屏保、休息提醒与背景样式",
+        L"智能整理的识别方式与模型接口"};
     const int page = ClampIntValue(m_page, 0, kPageCount - 1);
     painter.Text(kTitles[page],
                  RectF(layout.pageHeader.X, layout.pageHeader.Y,
@@ -2888,6 +2909,43 @@ void SettingsWindow::DrawNotificationsPage(Painter& painter)
                  StringAlignmentNear, StringAlignmentCenter, true);
 }
 
+void SettingsWindow::DrawDeadlinePage(Painter& painter)
+{
+    const auto& layout = m_layout;
+    const auto& palette = painter.Palette();
+    DrawCard(painter, layout.recordCard, L"智能整理");
+    painter.Text(L"在「智能整理」输入通知或粘贴截图，点「确认」自动添加待办。",
+                 layout.recordDirRow, 12.0f, false, palette.panelText);
+    painter.Text(L"地址留空时使用本机日期识别和 Windows OCR。",
+                 layout.autoSummaryRow, 12.0f, false, palette.panelText);
+    painter.Text(L"填入地址后，每次确认都会把本次文字和图片发送给该服务。",
+                 layout.recordHint, 11.0f, false, palette.panelTextSecondary);
+    DrawCard(painter, layout.aiCard, L"模型接口  ·  OpenAI 兼容");
+    DrawApiFields(painter);
+    painter.Text(L"处理图片需使用支持图文输入的模型。API Key 保存在本机注册表。",
+                 layout.aiFieldRows[3], 11.0f, false, palette.panelTextSecondary);
+}
+
+void SettingsWindow::DrawApiFields(Painter& painter)
+{
+    const bool ddlPage = m_page == 4;
+    const auto& layout = m_layout;
+    static const wchar_t* const labels[] = {L"API 地址", L"API Key", L"语音识别模型", L"摘要模型"};
+    static const wchar_t* const placeholders[] = {
+        L"留空使用本机识别，或填写 https://…/v1", L"本机接口可留空", L"模型名称，如 gpt-4o-mini"};
+    for (int index = 0; index < (ddlPage ? 3 : kTextFieldCount); ++index)
+    {
+        const RectF& row = layout.aiFieldRows[index];
+        painter.Text(ddlPage && index == 2 ? L"整理模型" : labels[index],
+                     RectF(row.X, row.Y, kAiLabelWidthDip * m_scale, row.Height),
+                     12.0f, false, painter.Palette().panelText);
+        DrawTextInput(painter, layout.aiFieldRects[index], FieldText(index),
+                      ddlPage ? placeholders[index] : TextFieldPlaceholder(index),
+                      m_focusField == index, index == 1 && !m_showApiKey,
+                      m_caretVisible, m_caretPos[index], index == 1, m_showApiKey);
+    }
+}
+
 void SettingsWindow::DrawMeetingPage(Painter& painter)
 {
     const DialogLayout& layout = m_layout;
@@ -2930,25 +2988,12 @@ void SettingsWindow::DrawMeetingPage(Painter& painter)
         StringAlignmentNear, StringAlignmentCenter, true);
 
     // --- AI service card ---------------------------------------------------
-    DrawCard(painter, layout.aiCard, L"AI 服务  ·  纪要与 DDL 共用");
-    static const wchar_t* const kFieldLabels[kTextFieldCount] = {
-        L"API 地址", L"API Key", L"语音识别模型", L"摘要模型"};
-    for (int index = 0; index < kTextFieldCount; ++index)
-    {
-        const RectF& row = layout.aiFieldRows[index];
-        painter.Text(kFieldLabels[index],
-                     RectF(row.X, row.Y, kAiLabelWidthDip * scale, row.Height),
-                     12.0f, false, palette.panelText);
-        const bool masked = index == 1 && !m_showApiKey;
-        DrawTextInput(painter, layout.aiFieldRects[index], FieldText(index),
-                      TextFieldPlaceholder(index), m_focusField == index,
-                      masked, m_caretVisible, m_caretPos[index],
-                      index == 1, m_showApiKey);
-    }
+    DrawCard(painter, layout.aiCard, L"AI 服务");
+    DrawApiFields(painter);
 
     // --- Hint lines under the cards ---------------------------------------
     painter.Text(
-        L"DDL 的 AI 整理使用摘要模型。要识别图片，请选择支持图文输入的模型。",
+        L"语音识别模型用于实时转写，摘要模型用于生成会议纪要。",
         RectF(layout.pageHint.X, layout.pageHint.Y, layout.pageHint.Width,
               layout.pageHint.Height * 0.5f),
         9.5f, false, palette.panelTextSecondary, 255, StringAlignmentNear,
@@ -3414,7 +3459,7 @@ void SettingsWindow::OnTimerTick()
 
 int SettingsWindow::HitTestControl(POINT clientPoint) const
 {
-    if (m_page == 2)
+    if (m_page == 2 || m_page == 4)
     {
         const Control* keyField = FindControl(kIdAiKey);
         if (keyField != nullptr && PtInRect(&keyField->rect, clientPoint) != FALSE)
@@ -3855,6 +3900,9 @@ void SettingsWindow::PerformAction(int id)
     case kIdNavScreensaver:
         SetPage(3);
         return;
+    case kIdNavDeadlines:
+        SetPage(4);
+        return;
 
     case kIdRecordOpen:
         RepaintControl(kIdRecordOpen); // drop the pressed state
@@ -3959,6 +4007,8 @@ void SettingsWindow::SetPage(int page)
 
     UnfocusTextField();
     m_page = page;
+    m_showApiKey = false;
+    for (int& caret : m_caretPos) caret = 0;
     if (page == 1)
         m_notificationAccess = GetNotificationAccessStatus();
 
@@ -3982,21 +4032,8 @@ int SettingsWindow::TextFieldIndexFromId(int id) const
 
 std::wstring& SettingsWindow::FieldText(int index)
 {
-    switch (index)
-    {
-    case 0:
-        return m_pending.aiApiBase;
-    case 1:
-        return m_pending.aiApiKey;
-    case 2:
-        return m_pending.aiSttModel;
-    default:
-        return m_pending.aiSummaryModel;
-    }
-}
-
-const std::wstring& SettingsWindow::FieldText(int index) const
-{
+    if (m_page == 4)
+        return index == 0 ? m_pending.ddlApiBase : index == 1 ? m_pending.ddlApiKey : m_pending.ddlModel;
     switch (index)
     {
     case 0:
@@ -4562,7 +4599,7 @@ SettingsWindow& SettingsWindowInstance()
 }
 } // namespace
 
-void ShowSettingsDialog(HWND owner, bool showAi)
+void ShowSettingsDialog(HWND owner)
 {
     if (!SettingsWindowInstance().Create(owner))
         return;
@@ -4571,7 +4608,6 @@ void ShowSettingsDialog(HWND owner, bool showAi)
     if (hwnd == nullptr)
         return;
 
-    if (showAi) SettingsWindowInstance().ShowAiPage();
     if (IsWindowVisible(hwnd) == FALSE)
         ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);

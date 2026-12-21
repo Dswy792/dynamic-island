@@ -216,11 +216,11 @@ bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring&
 }
 
 // Offline parser for short Chinese notices. Keep it lazy so the clock alone
-// does not compile patterns or start OCR. Ambiguous dates stay in the preview.
+// does not compile patterns or start OCR.
 std::wstring ExtractLocal(const std::wstring& input, Time now)
 {
-    const std::wregex date(LR"((今天|今日|明天|明日|后天|大后天)|((?:下|本|这)?(?:周|星期)([一二三四五六日天]))|(?:([0-9]{4})[-年./])?([0-9]{1,2})[-月./]([0-9]{1,2})[日号]?)");
-    const std::wregex clock(LR"((凌晨|早上|上午|中午|下午|晚上|晚)?\s{0,3}([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(?:[:：]([0-9]{1,2})|[点时]([0-9]{1,2}|[零一二两三四五六七八九十]{1,3}|半)?分?))");
+    const std::wregex date(LR"((今天|今日|明天|明日|后天|大后天)|((?:下|本|这)?(?:周|星期)([一二三四五六日天]))|(?:([0-9]{4})[ ]{0,2}[-年./·][ ]{0,2})?([0-9]{1,2})[ ]{0,2}[-月./·][ ]{0,2}([0-9]{1,2})[日号]?)");
+    const std::wregex clock(LR"((凌晨|早上|上午|中午|下午|晚上|晚|早)?\s{0,3}([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(?:[:：]([0-9]{1,2})|[点时]([0-9]{1,2}|[零一二两三四五六七八九十]{1,3}|半)?分?))");
     const auto today = Local(now);
     std::wstring source = input;
     for (auto& c : source)
@@ -228,18 +228,46 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
         if (c == L'；' || c == L';' || c == L'。') c = L'\n';
         if (c >= L'０' && c <= L'９') c = L'0' + (c - L'０');
     }
-    // Split comma-separated tasks only when both sides contain a date.
-    bool hasDate = false;
+    source = std::regex_replace(source, std::wregex(L"(今|明|后)(早|晚)"), L"$1天$2");
+    // A second date after a space can also start a new task.
+    size_t previousEnd = source.npos;
+    for (std::wsregex_iterator it(source.begin(), source.end(), date), end; it != end; ++it)
+    {
+        const auto pos = static_cast<size_t>(it->position());
+        if (pos > previousEnd && source[pos - 1] == L' ' &&
+            source.find_first_of(L"\n，,、", previousEnd) >= pos)
+            source[pos - 1] = L'，';
+        previousEnd = pos + it->length();
+    }
+    // Separate dated clauses and carry a shared date to the next explicit
+    // time in the same sentence, e.g. 明早九点开会，下午三点交稿.
+    std::wstring normalized, sharedDate;
+    bool hasClock = false;
     for (size_t start = 0; start < source.size();)
     {
-        const auto end = source.find_first_of(L"\n，,", start);
-        const bool dated = std::regex_search(source.substr(start, end - start), date);
-        if (hasDate && dated) source[start - 1] = L'\n';
+        const auto end = source.find_first_of(L"\n，,、", start);
+        const auto clause = source.substr(start, end - start);
+        std::wsmatch match;
+        const bool dated = std::regex_search(clause, match, date);
+        const bool timed = std::regex_search(clause, clock);
+        if (!sharedDate.empty() && (dated || (timed && hasClock)))
+        {
+            normalized.back() = L'\n';
+            if (!dated) normalized += sharedDate + L" ";
+        }
+        normalized += clause;
+        if (dated) sharedDate = match.str();
+        hasClock = timed || (!dated && hasClock);
         if (end == source.npos) break;
-        hasDate = source[end] != L'\n' && (hasDate || dated);
+        normalized += source[end];
+        if (source[end] == L'\n')
+        {
+            sharedDate.clear();
+            hasClock = false;
+        }
         start = end + 1;
     }
-    std::wistringstream lines(source);
+    std::wistringstream lines(normalized);
     std::wstring line, output;
     while (std::getline(lines, line))
     {
@@ -293,7 +321,7 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
         if (first == line.npos) continue;
         line = line.substr(first);
         if (line.rfind(L"前", 0) == 0 && line.size() > 1) line.erase(0, 1);
-        if (line.size() > 150) continue;
+        if (line.size() > 150) return {};
         std::replace(line.begin(), line.end(), L'\t', L' ');
         output += stamp + L" | " + Trim(line) + L"\r\n";
     }

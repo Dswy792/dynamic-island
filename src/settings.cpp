@@ -179,6 +179,9 @@ void LoadSettings()
         settings.aiSttModel = ReadString(key, L"AiSttModel", settings.aiSttModel);
         settings.aiSummaryModel =
             ReadString(key, L"AiSummaryModel", settings.aiSummaryModel);
+        settings.ddlApiBase = ReadString(key, L"DdlApiBase", settings.ddlApiBase);
+        settings.ddlApiKey = ReadString(key, L"DdlApiKey", settings.ddlApiKey);
+        settings.ddlModel = ReadString(key, L"DdlModel", settings.ddlModel);
 
         settings.screensaverEnable =
             ReadBool(key, L"ScreensaverEnable", settings.screensaverEnable);
@@ -266,6 +269,9 @@ bool SaveSettings()
     WriteRegString(key, L"AiApiKey", g_settings.aiApiKey);
     WriteRegString(key, L"AiSttModel", g_settings.aiSttModel);
     WriteRegString(key, L"AiSummaryModel", g_settings.aiSummaryModel);
+    WriteRegString(key, L"DdlApiBase", g_settings.ddlApiBase);
+    WriteRegString(key, L"DdlApiKey", g_settings.ddlApiKey);
+    WriteRegString(key, L"DdlModel", g_settings.ddlModel);
     WriteBool(key, L"ScreensaverEnable", g_settings.screensaverEnable);
     WriteInt(key, L"ScreensaverIntervalMinutes",
              g_settings.screensaverIntervalMinutes);

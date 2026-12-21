@@ -1,6 +1,7 @@
 // Exercise real Win32 controls without starting the app, loading user settings,
 // registering a tray icon, requesting notification access or recording audio.
 #include <windows.h>
+#include <commctrl.h>
 #include <gdiplus.h>
 #include <psapi.h>
 #include "deadlines.h"
@@ -72,6 +73,22 @@ SIZE_T PrivateBytes()
     return memory.PrivateUsage / 1024;
 }
 
+// Keep the real controls and visibility checks without putting a test
+// reminder over the user's desktop. Only hook windows on this test thread.
+LRESULT CALLBACK PositionTestWindow(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HCBT_CREATEWND)
+    {
+        auto* create = reinterpret_cast<CBT_CREATEWND*>(lp)->lpcs;
+        if (!(create->style & WS_CHILD))
+        {
+            create->x = GetSystemMetrics(SM_XVIRTUALSCREEN) - 20000;
+            create->y = GetSystemMetrics(SM_YVIRTUALSCREEN) - 20000;
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
 void TestDeadlines(HWND owner)
 {
     using namespace ddl;
@@ -86,10 +103,20 @@ void TestDeadlines(HWND owner)
           rows[1].due == ParseTime(L"2027-01-02 18:30") &&
           rows[2].due == ParseTime(L"2027-01-04 23:59"), "offline multi-task extraction across year end");
     Check(!ParseRows(L"2027-02-01 12:00 | A\ninvalid", rows, error) && rows.empty(),
-          "invalid preview rejects the entire import");
+          "invalid extraction rejects the entire import");
     Check(ParseRows(ExtractLocal(L"明天下午两点半前发初稿", now), rows, error) &&
           rows[0].due == ParseTime(L"2027-01-01 14:30") && rows[0].title == L"发初稿",
           "Chinese clock numerals and half hours");
+    Check(ParseRows(ExtractLocal(L"明早九点开会，下午三点交稿、明晚八点回访", now), rows, error) &&
+          rows.size() == 3 && rows[0].due == ParseTime(L"2027-01-01 09:00") &&
+          rows[1].due == ParseTime(L"2027-01-01 15:00") && rows[1].title == L"交稿" &&
+          rows[2].due == ParseTime(L"2027-01-01 20:00"), "shared day, morning and evening shorthand");
+    Check(ParseRows(ExtractLocal(L"明天下午三点开会 后天交作业", now), rows, error) &&
+          rows.size() == 2 && rows[0].title == L"开会" && rows[1].title == L"交作业",
+          "space-separated tasks with multiple dates");
+    Check(ParseRows(ExtractLocal(L"2028 · 03 · 15 18:30 Submit report", now), rows, error) &&
+          rows.size() == 1 && rows[0].due == ParseTime(L"2028-03-15 18:30") &&
+          rows[0].title == L"Submit report", "OCR date separators and spacing");
     std::vector<int> m;
     Check(ParseOffsets(L"1天，12h,30分钟 30m", m) && m == std::vector<int>({1440,720,30}) &&
           !ParseOffsets(L"-1h", m) && !ParseOffsets(L"1week", m), "custom offsets and validation");
@@ -157,18 +184,76 @@ void TestDeadlines(HWND owner)
     HWND panel = TestWindow(L"DynamicIslandDeadlines");
     Check(panel && IsWindowVisible(panel), "deadline panel opens");
     const auto shown = PrivateBytes();
+    auto visible = [&](int id) { return IsWindowVisible(GetDlgItem(panel, id)) != FALSE; };
+    auto click = [&](int id) { SendDlgItemMessageW(panel, id, BM_CLICK, 0, 0); };
+    auto listCount = [&]() { return SendDlgItemMessageW(panel, 100, LB_GETCOUNT, 0, 0); };
+    auto openFirst = [&]() {
+        SendDlgItemMessageW(panel, 100, LB_SETCURSEL, 0, 0);
+        SendMessageW(panel, WM_COMMAND, MAKEWPARAM(100, LBN_SELCHANGE),
+                     reinterpret_cast<LPARAM>(GetDlgItem(panel, 100)));
+    };
+    Check(visible(101) && visible(102) && !visible(103) && !visible(111) && listCount() == 0,
+          "home starts with no editor");
+    click(101);
+    Check(visible(103) && !visible(101) && !visible(109), "new opens a blank editor");
     SetDlgItemTextW(panel, 103, L"手动测试");
-    SetDlgItemTextW(panel, 104, LocalTime(Now() + 172800).c_str());
-    SendDlgItemMessageW(panel, 108, BM_CLICK, 0, 0);
-    Check(Load(file, rows) && rows.size() == 1 && rows.front().title == L"手动测试",
-          "manual editor creates a persisted task");
-    SendDlgItemMessageW(panel, 109, BM_CLICK, 0, 0);
-    Check(Load(file, rows) && rows.front().done, "mark complete persists");
-    SendDlgItemMessageW(panel, 102, BM_CLICK, 0, 0);
-    SetDlgItemTextW(panel, 116, (LocalTime(Now() + 86400) + L" | 批量任务\r\n" +
-        LocalTime(Now() + 86400) + L" | 第二项").c_str());
-    SendDlgItemMessageW(panel, 117, BM_CLICK, 0, 0);
-    Check(Load(file, rows) && rows.size() == 3, "batch import adds multiple tasks");
+    auto select = [&](int id, int value) { SendDlgItemMessageW(panel, id, CB_SETCURSEL, value, 0); };
+    SYSTEMTIME picked{};
+    Check(DateTime_GetSystemtime(GetDlgItem(panel, 104), &picked) == GDT_VALID &&
+          SendDlgItemMessageW(panel, 118, CB_GETCOUNT, 0, 0) == 24 &&
+          SendDlgItemMessageW(panel, 119, CB_GETCOUNT, 0, 0) == 60,
+          "calendar and time dropdowns initialized");
+    select(118, 15);
+    select(119, 25);
+    click(121); // remove the ordinary 12-hour reminder
+    click(107); // full-screen choices
+    Check(visible(124) && !visible(103), "custom reminder selector opens");
+    select(126, 45);
+    click(127);
+    click(128);
+    click(106);
+    click(130); // discard a new preset
+    click(113);
+    click(108);
+    Check(Load(file, rows) && rows.size() == 1 && rows.front().title == L"手动测试" &&
+          visible(100) && listCount() == 1 && !visible(103), "manual save returns to pending list");
+    Check(LocalTime(rows[0].due).substr(11) == L"15:25" &&
+          rows[0].notice == std::vector<int>{1440} &&
+          rows[0].fullscreen == std::vector<int>({120, 60, 45}),
+          "time dropdowns, quick toggles, custom duration and cancellation persist correctly");
+    openFirst();
+    Check(visible(109) && !visible(100), "opening an existing item shows completion action");
+    click(109);
+    Check(Load(file, rows) && rows.front().done && listCount() == 0, "completion removes pending item");
+    click(114);
+    Check(listCount() == 1, "completed items can be viewed separately");
+    openFirst();
+    click(109);
+    Check(Load(file, rows) && !rows.front().done && listCount() == 1, "restore returns to pending list");
+    auto extract = [&](const wchar_t* input) {
+        click(102);
+        SetDlgItemTextW(panel, 111, input);
+        click(115);
+        for (int i = 0; i < 250 && !IsWindowEnabled(GetDlgItem(panel, 115)); ++i)
+        {
+            Sleep(20);
+            SendMessageW(panel, WM_TIMER, 1, 0);
+        }
+    };
+    extract(L"明天下午三点开会，后天18:00交稿，后天18:00交稿");
+    Check(Load(file, rows) && rows.size() == 3 && listCount() == 3 && !visible(111) &&
+          rows[1].title == L"开会" && rows[2].title == L"交稿",
+          "one confirmation extracts, deduplicates and saves multiple tasks");
+    extract(L"还要交作业");
+    Check(visible(111) && GetWindowTextLengthW(GetDlgItem(panel, 111)) > 0 &&
+          Load(file, rows) && rows.size() == 3, "missing dates preserve input and do not write");
+    click(113);
+    click(101);
+    click(129);
+    Check(!IsWindow(panel), "custom close button closes panel");
+    Show();
+    panel = TestWindow(L"DynamicIslandDeadlines");
+    Check(visible(100) && listCount() == 3 && !visible(103), "reopening defaults to all pending tasks");
     Shutdown();
     std::printf("DDL private KiB baseline=%zu idle=%zu panel=%zu closed=%zu\n",
                 baseline, idle, shown, PrivateBytes());
@@ -298,7 +383,10 @@ int main()
     InitIslandLayout(owner);
     InitIslandAnimation(owner);
     const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HHOOK hook = SetWindowsHookExW(WH_CBT, PositionTestWindow, nullptr, GetCurrentThreadId());
+    Check(hook != nullptr, "test windows positioned outside desktop");
     TestDeadlines(owner);
+    UnhookWindowsHookEx(hook);
     TestLayout();
     TestRecordingDialog(owner);
     TestTimers(owner);

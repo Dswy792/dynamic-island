@@ -151,6 +151,10 @@ struct AppSettings
     std::wstring aiApiKey;
     std::wstring aiSttModel = L"whisper-1";
     std::wstring aiSummaryModel = L"gpt-4o-mini";
+    // DDL input stays local until the user sets a dedicated endpoint.
+    std::wstring ddlApiBase;
+    std::wstring ddlApiKey;
+    std::wstring ddlModel;
 
     // Screensaver / rest reminder (v5.5, built-in full-screen overlay).
     bool screensaverEnable = false;
