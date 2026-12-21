@@ -73,18 +73,25 @@ struct Countdown
 Countdown FindCountdown(const std::wstring& text, const std::wregex& pattern)
 {
     auto unit = [](const std::wstring& word) -> int {
-        if (word == L"天") return 86400;
-        if (word == L"小时" || word == L"钟头") return 3600;
+        const auto initial = towlower(word.front());
+        if (word == L"天" || initial == L'd') return 86400;
+        if (word == L"小时" || word == L"钟头" || initial == L'h') return 3600;
         if (word == L"刻钟") return 900;
-        return word[0] == L'分' ? 60 : 1;
+        if (initial == L'分' || initial == L'm') return 60;
+        return 1;
     };
     for (std::wsregex_iterator it(text.begin(), text.end(), pattern), end; it != end; ++it)
     {
         const auto& m = *it;
         if (!m[1].matched && !m[7].matched) continue;
         const auto pos = static_cast<size_t>(m.position());
-        if (pos && !m[1].matched && (iswdigit(text[pos-1]) || text[pos-1] == L'.' ||
-                                     text[pos-1] == L'-')) continue;
+        if (pos && !m[1].matched)
+        {
+            const auto prev = text[pos - 1];
+            if (iswdigit(prev) || prev == L'.' || prev == L'-') continue;
+            // Avoid the numeric tail of a model name such as X60s.
+            if (iswdigit(text[pos]) && (prev == L'_' || (prev <= 127 && iswalpha(prev)))) continue;
+        }
         const auto size = unit(m.str(4));
         const bool half = m.str(2) == L"半";
         Time delay = half ? size / 2 : ClockNumber(m.str(2)) * Time(size);
@@ -125,6 +132,23 @@ std::wstring CleanExtractedTitle(std::wstring_view title)
             [title](std::wstring_view word) { return title.substr(0, word.size()) == word; });
         if (it == std::end(prefixes)) break;
         title.remove_prefix(it->size());
+    }
+    // Resolve a callback only for a known role and an unambiguous request.
+    // Keep explicit recipients, quotes and longer instructions intact.
+    constexpr std::wstring_view roles[] = {
+        L"老师", L"导师", L"教授", L"同学", L"同事", L"经理", L"老板", L"领导", L"爸爸", L"妈妈"
+    };
+    for (const auto role : roles)
+    {
+        if (title.substr(0, role.size()) != role) continue;
+        const auto request = title.substr(role.size());
+        const auto verb = request.substr(0, 2);
+        if (verb != L"让我" && verb != L"叫我" && verb != L"请我" && verb != L"要我") break;
+        if (request.substr(2, 2) != L"给他" && request.substr(2, 2) != L"给她") break;
+        const auto action = request.substr(4);
+        if (action == L"打电话" || action == L"回电话" || action == L"打个电话" || action == L"回个电话")
+            return L"给" + std::wstring(role) + std::wstring(action);
+        break;
     }
     return std::wstring(title);
 }
@@ -328,10 +352,12 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
 {
     const std::wregex date(LR"((今天|今日|明天|明日|后天|大后天)|((?:下|本|这)?(?:周|星期)([一二三四五六日天]))|(?:([0-9]{4})[ ]{0,2}[-年./·][ ]{0,2})?([0-9]{1,2})[ ]{0,2}[-月./·][ ]{0,2}([0-9]{1,2})[日号]?)");
     const std::wregex clock(LR"((凌晨|早上|上午|中午|下午|晚上|晚|早)?\s{0,3}([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(?:[:：]([0-9]{1,2})|[点时]([0-9]{1,2}|[零一二两三四五六七八九十]{1,3}|半)?分?))");
+    const std::wstring units =
+        LR"((小时|钟头|分钟|分|秒钟|秒|天|刻钟|(?:seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)(?![a-z_])))";
     const std::wregex countdown(
-        LR"((再过|过|还有|倒计时)?[ \t]{0,2}([0-9]{1,6}|[零一二两三四五六七八九十]{1,3}|半)[ \t]{0,2}个?(半)?)"
-        LR"((小时|钟头|分钟|分|秒钟|秒|天|刻钟)(?:[ \t]{0,2}([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(小时|分钟|分|秒钟|秒))?)"
-        LR"([ \t]{0,2}(之后|以后|后|内)?)");
+        LR"((再过|过|还有|倒计时)?[ \t]{0,2}([0-9]{1,6}|[零一二两三四五六七八九十]{1,3}|半)[ \t]{0,2}个?(半)?)" + units +
+        LR"((?:[ \t]{0,2}([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})[ \t]{0,2})" + units +
+        LR"()?[ \t]{0,2}(之后|以后|后|内)?)", std::regex_constants::icase);
     const auto today = Local(now);
     std::wstring source = input;
     for (auto& c : source)

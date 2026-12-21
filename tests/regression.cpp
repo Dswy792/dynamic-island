@@ -174,6 +174,20 @@ void TestDeadlines(HWND owner)
           rows[0].fullscreen == std::vector<int>({60, 0}) && rows[1].due == clickTime + 9000 &&
           rows[1].fullscreen == std::vector<int>({120, 60, 0}) && rows[2].due == clickTime + 30,
           "compound countdown duration keeps only upcoming reminder offsets");
+    Check(countdown(L"60s后经理让我给她回电话") && rows.size() == 1 &&
+          rows[0].title == L"给经理回电话" && rows[0].due == clickTime + 60,
+          "short seconds unit and callback recipient");
+    Check(countdown(L"再过 30 SEC 提醒我关火，5min后出门，1H 30 m 后开会，2d后提交") &&
+          rows.size() == 4 && rows[0].title == L"关火" && rows[0].due == clickTime + 30 &&
+          rows[1].due == clickTime + 300 && rows[2].due == clickTime + 5400 &&
+          rows[3].due == clickTime + 172800, "case insensitive English countdown units");
+    Check(countdown(L"1h30m后休息；2分钟15s后关火；60 seconds 后老师让我给同学打电话") &&
+          rows.size() == 3 && rows[0].due == clickTime + 5400 && rows[1].due == clickTime + 135 &&
+          rows[2].due == clickTime + 60 && rows[2].title == L"老师让我给同学打电话",
+          "compact and mixed countdown units preserve explicit recipients");
+    Check(!countdown(L"看60s视频") && !countdown(L"5ms后启动") && !countdown(L"再过5minutesX启动") &&
+          !countdown(L"查看X60s后盖") && !countdown(L"-3s后提交"),
+          "ignore durations without a cue, unknown units and product codes");
     Check(!countdown(L"看十分钟视频") && !countdown(L"再过0分钟交作业") &&
           !countdown(L"一分钟后提醒我") && !countdown(L"-5分钟后提交"),
           "reject ambiguous durations and missing countdown titles");
