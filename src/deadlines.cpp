@@ -60,6 +60,67 @@ int ClockNumber(const std::wstring& value)
     }
     return n;
 }
+
+// Require a countdown cue, so e.g. “看十分钟视频” is not a deadline.
+// Keep the duration separate from calendar timestamps to avoid minute
+// rounding, including when a countdown crosses midnight.
+struct Countdown
+{
+    size_t start = 0, length = 0;
+    Time seconds = 0;
+};
+
+Countdown FindCountdown(const std::wstring& text, const std::wregex& pattern)
+{
+    auto unit = [](const std::wstring& word) -> int {
+        if (word == L"天") return 86400;
+        if (word == L"小时" || word == L"钟头") return 3600;
+        if (word == L"刻钟") return 900;
+        return word[0] == L'分' ? 60 : 1;
+    };
+    for (std::wsregex_iterator it(text.begin(), text.end(), pattern), end; it != end; ++it)
+    {
+        const auto& m = *it;
+        if (!m[1].matched && !m[7].matched) continue;
+        const auto pos = static_cast<size_t>(m.position());
+        if (pos && !m[1].matched && (iswdigit(text[pos-1]) || text[pos-1] == L'.' ||
+                                     text[pos-1] == L'-')) continue;
+        const auto size = unit(m.str(4));
+        const bool half = m.str(2) == L"半";
+        Time delay = half ? size / 2 : ClockNumber(m.str(2)) * Time(size);
+        if (m[3].matched)
+        {
+            if (half || size < 3600) continue;
+            delay += size / 2;
+        }
+        if (m[5].matched)
+        {
+            const auto smaller = unit(m.str(6));
+            if (smaller >= size) continue;
+            delay += ClockNumber(m.str(5)) * Time(smaller);
+        }
+        return {pos, static_cast<size_t>(m.length()), delay};
+    }
+    return {};
+}
+
+std::wstring CountdownTitle(std::wstring line, const Countdown& timer)
+{
+    line.erase(timer.start, timer.length);
+    const std::wstring_view separators = L" \r\n\t　，,、:：。！!";
+    auto first = line.find_first_not_of(separators);
+    if (first == line.npos) return {};
+    line = line.substr(first, line.find_last_not_of(separators) - first + 1);
+    for (const auto* prefix : {L"请", L"帮我", L"在", L"提醒我", L"我需要", L"我要", L"我得", L"记得"})
+    {
+        if (line.rfind(prefix, 0) != 0) continue;
+        first = line.find_first_not_of(separators, wcslen(prefix));
+        if (first == line.npos) return {};
+        line.erase(0, first);
+    }
+    std::replace(line.begin(), line.end(), L'\t', L' ');
+    return line;
+}
 }
 
 Time Now()
@@ -95,6 +156,8 @@ std::wstring Remaining(Time seconds)
 {
     if (seconds == 0)
         return L"现在截止";
+    if (seconds > 0 && seconds < 60)
+        return L"还剩 " + std::to_wstring(seconds) + L"秒";
     Time minutes = (std::abs(seconds) + 59) / 60;
     std::wstring s = seconds < 0 ? L"已逾期 " : L"还剩 ";
     if (minutes >= 1440)
@@ -185,7 +248,8 @@ Event Pending(const Task& task, Time now)
     return result;
 }
 
-bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring& error)
+bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring& error,
+               Time reference)
 {
     tasks.clear();
     std::wistringstream stream(rows);
@@ -197,7 +261,25 @@ bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring&
         row = Trim(row);
         if (row.empty()) continue;
         Task t;
-        if (row.size() > 16)
+        if (row.front() == L'+')
+        {
+            const auto separator = row.find(L's');
+            Time seconds = 0;
+            if (separator != row.npos && Number(row.substr(1, separator-1), seconds) &&
+                seconds > 0 && seconds <= 365 * 86400LL)
+            {
+                const auto rest = Trim(row.substr(separator + 1));
+                if (!rest.empty() && rest.front() == L'|') t.title = Trim(rest.substr(1));
+                t.due = reference + seconds;
+                // A countdown should ring at zero, never on creation for
+                // warning offsets already reached before it was requested.
+                for (auto offsets : {&t.notice, &t.fullscreen})
+                    offsets->erase(std::remove_if(offsets->begin(), offsets->end(),
+                        [seconds](int minutes) { return minutes * 60LL >= seconds; }), offsets->end());
+                t.fullscreen.push_back(0);
+            }
+        }
+        else if (row.size() > 16)
         {
             t.due = ParseTime(row.substr(0, 16));
             t.title = Trim(row.substr(16));
@@ -221,6 +303,10 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
 {
     const std::wregex date(LR"((今天|今日|明天|明日|后天|大后天)|((?:下|本|这)?(?:周|星期)([一二三四五六日天]))|(?:([0-9]{4})[ ]{0,2}[-年./·][ ]{0,2})?([0-9]{1,2})[ ]{0,2}[-月./·][ ]{0,2}([0-9]{1,2})[日号]?)");
     const std::wregex clock(LR"((凌晨|早上|上午|中午|下午|晚上|晚|早)?\s{0,3}([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(?:[:：]([0-9]{1,2})|[点时]([0-9]{1,2}|[零一二两三四五六七八九十]{1,3}|半)?分?))");
+    const std::wregex countdown(
+        LR"((再过|过|还有|倒计时)?[ \t]{0,2}([0-9]{1,6}|[零一二两三四五六七八九十]{1,3}|半)[ \t]{0,2}个?(半)?)"
+        LR"((小时|钟头|分钟|分|秒钟|秒|天|刻钟)(?:[ \t]{0,2}([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(小时|分钟|分|秒钟|秒))?)"
+        LR"([ \t]{0,2}(之后|以后|后|内)?)");
     const auto today = Local(now);
     std::wstring source = input;
     for (auto& c : source)
@@ -242,28 +328,33 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
     // Separate dated clauses and carry a shared date to the next explicit
     // time in the same sentence, e.g. 明早九点开会，下午三点交稿.
     std::wstring normalized, sharedDate;
-    bool hasClock = false;
+    bool hasClock = false, hasCountdown = false;
     for (size_t start = 0; start < source.size();)
     {
         const auto end = source.find_first_of(L"\n，,、", start);
         const auto clause = source.substr(start, end - start);
         std::wsmatch match;
         const bool dated = std::regex_search(clause, match, date);
+        const bool relative = FindCountdown(clause, countdown).length != 0;
         const bool timed = std::regex_search(clause, clock);
-        if (!sharedDate.empty() && (dated || (timed && hasClock)))
+        if ((!sharedDate.empty() || hasCountdown) && (dated || relative || (timed && hasClock)))
         {
             normalized.back() = L'\n';
-            if (!dated) normalized += sharedDate + L" ";
+            if (!dated && !relative) normalized += sharedDate + L" ";
         }
         normalized += clause;
-        if (dated) sharedDate = match.str();
-        hasClock = timed || (!dated && hasClock);
+        if (relative || dated)
+        {
+            hasCountdown = relative;
+            sharedDate = relative ? L"" : match.str();
+        }
+        hasClock = !hasCountdown && (timed || (!dated && hasClock));
         if (end == source.npos) break;
         normalized += source[end];
         if (source[end] == L'\n')
         {
             sharedDate.clear();
-            hasClock = false;
+            hasClock = hasCountdown = false;
         }
         start = end + 1;
     }
@@ -271,6 +362,14 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
     std::wstring line, output;
     while (std::getline(lines, line))
     {
+        const auto timer = FindCountdown(line, countdown);
+        if (timer.length)
+        {
+            const auto title = CountdownTitle(line, timer);
+            if (timer.seconds <= 0 || title.empty() || title.size() > 150) return {};
+            output += L"+" + std::to_wstring(timer.seconds) + L"s | " + title + L"\r\n";
+            continue;
+        }
         std::wsmatch d, c;
         if (!std::regex_search(line, d, date)) continue;
         int year = today.wYear, month = today.wMonth, day = today.wDay;

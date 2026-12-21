@@ -237,6 +237,13 @@ void PaintPanel(HDC dc)
     }
 }
 
+std::wstring DisplayDue(Time due)
+{
+    auto value = LocalTime(due);
+    if (due % 60) value += (due % 60 < 10 ? L":0" : L":") + std::to_wstring(due % 60);
+    return value;
+}
+
 void DrawControl(const DRAWITEMSTRUCT& d)
 {
     const auto c = Colors();
@@ -275,8 +282,9 @@ void DrawControl(const DRAWITEMSTRUCT& d)
         const LONG left = r.left + Px(actionWidth), right = r.right - Px(actionWidth);
         Label(dc, {left,cy-Px(23),right,cy+Px(2)}, task.title, Px(15),
               task.done ? c.muted : c.text, true);
-        Label(dc, {left,cy+Px(3),left+Px(125),cy+Px(23)}, LocalTime(task.due), Px(12), c.muted);
-        Label(dc, {left+Px(129),cy+Px(3),right,cy+Px(23)},
+        const LONG split = left + Px(task.due % 60 ? 146 : 125);
+        Label(dc, {left,cy+Px(3),split,cy+Px(23)}, DisplayDue(task.due), Px(12), c.muted);
+        Label(dc, {split+Px(4),cy+Px(3),right,cy+Px(23)},
               task.done ? L"已完成" : Remaining(remaining), Px(12), tone);
         return;
     }
@@ -466,7 +474,7 @@ void ChangeTask(int index, bool remove)
     {
         const auto& task = change.before;
         if (!panelui::Prompt(panel, L"删除这条待办？",
-            task.title + L"\n" + LocalTime(task.due) + L"\n\n关联提醒也会删除。可在列表中撤回。",
+            task.title + L"\n" + DisplayDue(task.due) + L"\n\n关联提醒也会删除。可在列表中撤回。",
             L"删除", Icon::Trash, true)) return;
         // The modal dialog pumps messages, including the reminder timer.
         if (!panel || alert || index >= static_cast<int>(tasks.size()) ||
@@ -585,6 +593,10 @@ void SaveEditor()
     Task t;
     t.title = Text(Title);
     t.due = SelectedDue();
+    // The editor only exposes minutes. Preserve a countdown's seconds
+    // when editing the title or reminder settings without changing its time.
+    if (editing >= 0 && LocalTime(t.due) == LocalTime(tasks[editing].due))
+        t.due = tasks[editing].due;
     if (t.title.empty()) return Status(L"请填写事项标题", true);
     if (!t.due || (t.due <= Now() && (editing < 0 || t.due != tasks[editing].due)))
         return Status(L"请选择未来的截止日期和时间", true);
@@ -606,11 +618,11 @@ void SaveEditor()
     if (Commit(std::move(updated))) Home(t.done, L"已保存");
 }
 
-void ImportRows(const std::wstring& input)
+void ImportRows(const std::wstring& input, Time reference)
 {
     std::vector<Task> rows;
     std::wstring error;
-    if (!ParseRows(input, rows, error)) return Status(L"有事项缺少有效的日期或标题，请补充后再确认", true);
+    if (!ParseRows(input, rows, error, reference)) return Status(L"有事项缺少有效的日期或标题，请补充后再确认", true);
     const auto now = Now();
     auto updated = tasks;
     for (auto& row : rows)
@@ -686,6 +698,7 @@ LRESULT CALLBACK InputProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, 
 
 void Busy(bool busy)
 {
+    SetTimer(panel, 1, busy ? 100 : 1000, nullptr);
     for (int id : {Image, Import}) EnableWindow(Item(id), !busy);
     SendMessageW(Item(Source), EM_SETREADONLY, busy, 0);
     Set(Back, busy ? L"取消" : L"返回");
@@ -852,7 +865,7 @@ void PollJob()
         }
         return Status(result->error, true);
     }
-    ImportRows(result->rows);
+    ImportRows(result->rows, result->reference);
 }
 
 void Action(int id, int code)
@@ -1058,11 +1071,26 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         PollJob();
         if (clearStatusAt && GetTickCount64() >= clearStatusAt) Status();
-        static Time minute = 0;
-        if (Now() / 60 != minute)
+        if (page == Page::Home && !archive)
         {
-            minute = Now() / 60;
-            InvalidateRect(Item(List), nullptr, TRUE);
+            // Only repaint visible rows when their remaining-time label changes.
+            const auto now = Now();
+            static Time lastUpdate = 0;
+            const auto elapsed = now - lastUpdate;
+            lastUpdate = now;
+            HWND list = Item(List);
+            const auto first = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+            const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);
+            for (auto row = first; row < count && row < first + 5; ++row)
+            {
+                const auto index = SendMessageW(list, LB_GETITEMDATA, row, 0);
+                if (index == LB_ERR) continue;
+                const auto left = tasks[index].due - now;
+                if (Remaining(left) == Remaining(left + elapsed)) continue;
+                RECT rect{};
+                SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&rect));
+                InvalidateRect(list, &rect, FALSE);
+            }
         }
         return 0;
     }
@@ -1106,7 +1134,7 @@ void PaintAlert(HDC dc, HWND hwnd)
     Glyph(dc, {cx-px(16),cy-px(198),cx+px(16),cy-px(166)}, Icon::Clock, c.mint);
     line(t.title, -90, 36, c.text, true);
     line(Remaining(t.due - Now()), -12, 42, c.mint, true);
-    line(L"截止于  " + LocalTime(t.due), 54, 17, c.muted, false);
+    line(L"截止于  " + DisplayDue(t.due), 54, 17, c.muted, false);
     line(L"按 Esc 关闭本次提醒", 220, 13, c.muted, false);
 }
 

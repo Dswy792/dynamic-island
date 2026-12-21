@@ -1377,7 +1377,8 @@ bool RequestDeadlineChat(const AiApiSettings& ai, const std::wstring& localNow,
         "同一截止时间的不同任务也分别列出。合并重复通知，忽略已完成、已取消的事项和消息发送时间。"
         "将每件事概括为简洁中文标题，保留关键要求。按本地时间解析相对日期。"
         "只有日期时取23:59。无明确日期用 ????-??-?? ??:??，不要编造。"
-        "每件事只输出一行 YYYY-MM-DD HH:MM | 标题，不要编号、解释或代码块。没有任务则输出无。";
+        "明确的倒计时用 +秒数s | 标题，例如再过一分钟我要提交作业输出 +60s | 提交作业。"
+        "其他事项用 YYYY-MM-DD HH:MM | 标题。每项一行，不要编号、解释或代码块。没有任务则输出无。";
     std::string body = "{\"model\":\"" + JsonEscape(WideToUtf8(ai.summaryModel)) +
         "\",\"messages\":[{\"role\":\"system\",\"content\":\"" + JsonEscape(system) +
         "\"},{\"role\":\"user\",\"content\":";

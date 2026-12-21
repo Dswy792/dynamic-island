@@ -33,7 +33,8 @@ bool ValidTask(const Task& task);
 void Arm(Task& task, Time now);
 Event Pending(const Task& task, Time now);
 std::wstring ExtractLocal(const std::wstring& input, Time now);
-bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring& error);
+bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring& error,
+               Time reference = Now());
 bool Load(const std::wstring& path, std::vector<Task>& tasks);
 bool Save(const std::wstring& path, const std::vector<Task>& tasks);
 

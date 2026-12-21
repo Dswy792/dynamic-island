@@ -137,6 +137,31 @@ void TestDeadlines(HWND owner)
     Check(ParseRows(ExtractLocal(L"2028 · 03 · 15 18:30 Submit report", now), rows, error) &&
           rows.size() == 1 && rows[0].due == ParseTime(L"2028-03-15 18:30") &&
           rows[0].title == L"Submit report", "OCR date separators and spacing");
+    const auto clickTime = ParseTime(L"2026-12-31 23:59") + 47;
+    auto countdown = [&](const std::wstring& input) {
+        return ParseRows(ExtractLocal(input, clickTime), rows, error, clickTime);
+    };
+    Check(countdown(L"再过一分钟我要提交作业") && rows.size() == 1 &&
+          rows[0].title == L"提交作业" && rows[0].due == clickTime + 60 &&
+          LocalTime(rows[0].due) == L"2027-01-01 00:00",
+          "one minute countdown preserves seconds at midnight");
+    Arm(rows[0], clickTime + 2);
+    Check(!Pending(rows[0], clickTime + 59).at &&
+          Pending(rows[0], clickTime + 60).at == rows[0].due &&
+          Pending(rows[0], clickTime + 60).fullscreen,
+          "no early countdown alert, fullscreen at zero despite parsing latency");
+    Check(countdown(L"１０ 分钟后提醒我交稿，半小时后取快递，明天下午三点开会") && rows.size() == 3 &&
+          rows[0].due == clickTime + 600 && rows[0].title == L"交稿" &&
+          rows[1].due == clickTime + 1800 && rows[2].due == ParseTime(L"2027-01-01 15:00") &&
+          rows[2].fullscreen == std::vector<int>({120, 60}), "mixed countdown and calendar tasks");
+    Check(countdown(L"一个半小时后发邮件；2小时30分钟后看结果；再过三十秒提醒我关火") &&
+          rows.size() == 3 && rows[0].due == clickTime + 5400 &&
+          rows[0].fullscreen == std::vector<int>({60, 0}) && rows[1].due == clickTime + 9000 &&
+          rows[1].fullscreen == std::vector<int>({120, 60, 0}) && rows[2].due == clickTime + 30,
+          "compound countdown duration keeps only upcoming reminder offsets");
+    Check(!countdown(L"看十分钟视频") && !countdown(L"再过0分钟交作业") &&
+          !countdown(L"一分钟后提醒我") && !countdown(L"-5分钟后提交"),
+          "reject ambiguous durations and missing countdown titles");
     std::vector<int> m;
     Check(ParseOffsets(L"1天，12h,30分钟 30m", m) && m == std::vector<int>({1440,720,30}) &&
           !ParseOffsets(L"-1h", m) && !ParseOffsets(L"1week", m), "custom offsets and validation");
@@ -353,6 +378,19 @@ void TestDeadlines(HWND owner)
     Check(Load(file, rows) && rows.size() == 6 && listCount() == 6 &&
           SendDlgItemMessageW(panel, 100, LB_GETITEMDATA, 3, 0) == scrolled,
           "undo restores sorted order after scrolling");
+    const auto confirmed = Now();
+    extract(L"再过一分钟我要提交作业");
+    Check(Load(file, rows) && rows.size() == 7 && rows.back().title == L"提交作业" &&
+          rows.back().due >= confirmed + 60 && rows.back().due <= Now() + 60 &&
+          rows.back().notice.empty() && rows.back().fullscreen == std::vector<int>{0},
+          "real panel saves one minute countdown with no immediate reminder");
+    const auto exactDue = rows.back().due;
+    SendDlgItemMessageW(panel, 100, LB_SETTOPINDEX, 0, 0);
+    rowClick(0, 0);
+    SetDlgItemTextW(panel, 103, L"提交英语作业");
+    click(108);
+    Check(Load(file, rows) && rows.back().title == L"提交英语作业" && rows.back().due == exactDue,
+          "editing title keeps exact countdown seconds");
     Shutdown();
     std::printf("DDL private KiB baseline=%zu idle=%zu panel=%zu closed=%zu\n",
                 baseline, idle, shown, PrivateBytes());

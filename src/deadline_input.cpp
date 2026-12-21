@@ -142,7 +142,7 @@ std::shared_ptr<Extraction> ExtractAsync(std::wstring text, std::string jpeg,
                                          bool useAi, AiApiSettings settings)
 {
     auto result = std::make_shared<Extraction>();
-    const Time now = Now();
+    const Time now = result->reference;
     try
     {
         std::thread([result, now, text = std::move(text), jpeg = std::move(jpeg),
@@ -172,7 +172,7 @@ std::shared_ptr<Extraction> ExtractAsync(std::wstring text, std::string jpeg,
                         result->rows = ExtractLocal(text, now);
                 }
                 if (result->error.empty() && (result->rows.empty() || result->rows == L"无"))
-                    result->error = L"未提取到任务，请补充日期、时间和事项";
+                    result->error = L"请写明事项和时间，例如「一分钟后交作业」";
                 if (result->rows.size() > 30000)
                     result->error = L"结果太长，请分批整理";
             }
