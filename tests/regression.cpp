@@ -6,6 +6,7 @@
 #include <psapi.h>
 #include "deadlines.h"
 #include "deadline_input.h"
+#include "settings.h"
 #include "panel_ui.h"
 #include "theme.h"
 
@@ -431,6 +432,20 @@ void TestDeadlines(HWND owner)
     DeleteObject(bmp);
     Check(ok && jpeg.size() > 2 && static_cast<unsigned char>(jpeg[0]) == 0xff &&
           static_cast<unsigned char>(jpeg[1]) == 0xd8, "clipboard bitmap encodes as bounded JPEG");
+    AppSettings config;
+    config.ddlApiBase = L"https://api.deepseek.com/";
+    config.ddlModel = L" DeepSeek ";
+    config.aiSummaryModel = L"DeepSeek";
+    ValidateSettings(config);
+    Check(config.ddlModel == L"deepseek-flash" && config.aiSummaryModel == L"DeepSeek",
+          "DDL normalizes the official DeepSeek alias without changing meeting settings");
+    Check(ResolveDeadlineModel(L"API.DeepSeek.com/v1", L"deepseek") == L"deepseek-flash" &&
+          ResolveDeadlineModel(config.ddlApiBase, L" deepseek-v4-pro ") == L"deepseek-v4-pro" &&
+          ResolveDeadlineModel(config.ddlApiBase, L"").empty(),
+          "DeepSeek accepts a bare host and keeps explicit model IDs");
+    Check(ResolveDeadlineModel(L"https://api.deepseek.com.example.invalid/v1", L"DeepSeek") == L"DeepSeek" &&
+          ResolveDeadlineModel(L"http://127.0.0.1:8000/v1", L"DeepSeek") == L"DeepSeek",
+          "custom deployments keep their own model names");
     std::wstring result;
     Check(!RequestDeadlineChat({L"https://example.invalid/v1", {}, {}, L"test"},
           LocalTime(now), L"test", jpeg, result, error) && !error.empty(),

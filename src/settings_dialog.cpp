@@ -2923,7 +2923,7 @@ void SettingsWindow::DrawDeadlinePage(Painter& painter)
                  layout.recordHint, 11.0f, false, palette.panelTextSecondary);
     DrawCard(painter, layout.aiCard, L"模型接口  ·  OpenAI 兼容");
     DrawApiFields(painter);
-    painter.Text(L"处理图片需使用支持图文输入的模型。API Key 保存在本机注册表。",
+    painter.Text(L"DeepSeek 官方图文模型可填 deepseek-flash。API Key 保存在本机注册表。",
                  layout.aiFieldRows[3], 11.0f, false, palette.panelTextSecondary);
 }
 
@@ -2933,7 +2933,7 @@ void SettingsWindow::DrawApiFields(Painter& painter)
     const auto& layout = m_layout;
     static const wchar_t* const labels[] = {L"API 地址", L"API Key", L"语音识别模型", L"摘要模型"};
     static const wchar_t* const placeholders[] = {
-        L"留空使用本机识别，或填写 https://…/v1", L"本机接口可留空", L"模型名称，如 gpt-4o-mini"};
+        L"留空使用本机识别，或填写 https://…/v1", L"本机接口可留空", L"模型 ID，如 deepseek-flash"};
     for (int index = 0; index < (ddlPage ? 3 : kTextFieldCount); ++index)
     {
         const RectF& row = layout.aiFieldRows[index];

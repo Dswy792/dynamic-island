@@ -32,6 +32,7 @@
 #include <wincrypt.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1351,6 +1352,21 @@ std::wstring BuildFailureNote(const std::wstring& sessionName,
 
 } // namespace
 
+std::wstring ResolveDeadlineModel(const std::wstring& baseUrl, const std::wstring& model)
+{
+    const auto id = TrimWide(model);
+    if (_wcsicmp(id.c_str(), L"DeepSeek") != 0) return id;
+
+    // Third-party gateways may use the provider name as a deployment ID.
+    std::wstring base;
+    URL_COMPONENTS parts{};
+    if (NormalizeBaseUrl(baseUrl, &base, nullptr) && CrackUrl(base, &parts, nullptr) &&
+        parts.nScheme == INTERNET_SCHEME_HTTPS &&
+        _wcsicmp(std::wstring(parts.lpszHostName, parts.dwHostNameLength).c_str(), L"api.deepseek.com") == 0)
+        return L"deepseek-flash";
+    return id;
+}
+
 bool RequestDeadlineChat(const AiApiSettings& ai, const std::wstring& localNow,
                          const std::wstring& input, const std::string& jpeg,
                          std::wstring& output, std::wstring& error)
@@ -1366,7 +1382,9 @@ bool RequestDeadlineChat(const AiApiSettings& ai, const std::wstring& localNow,
         error = L"请使用 HTTPS 或本机接口，地址不含查询参数";
         return false;
     }
-    if ((!local && TrimWide(ai.apiKey).empty()) || TrimWide(ai.summaryModel).empty())
+    const auto model = ResolveDeadlineModel(base, ai.summaryModel);
+    const auto key = TrimWide(ai.apiKey);
+    if ((!local && key.empty()) || model.empty())
     {
         error = L"请在「设置 → DDL 提醒」填写模型名称，远程接口还需 API Key";
         return false;
@@ -1379,7 +1397,7 @@ bool RequestDeadlineChat(const AiApiSettings& ai, const std::wstring& localNow,
         "只有日期时取23:59。无明确日期用 ????-??-?? ??:??，不要编造。"
         "明确的倒计时用 +秒数s | 标题，例如再过一分钟我要提交作业输出 +60s | 提交作业。"
         "其他事项用 YYYY-MM-DD HH:MM | 标题。每项一行，不要编号、解释或代码块。没有任务则输出无。";
-    std::string body = "{\"model\":\"" + JsonEscape(WideToUtf8(ai.summaryModel)) +
+    std::string body = "{\"model\":\"" + JsonEscape(WideToUtf8(model)) +
         "\",\"messages\":[{\"role\":\"system\",\"content\":\"" + JsonEscape(system) +
         "\"},{\"role\":\"user\",\"content\":";
     const auto text = JsonEscape(WideToUtf8(input.empty() ? L"请整理附图" : input));
@@ -1410,13 +1428,42 @@ bool RequestDeadlineChat(const AiApiSettings& ai, const std::wstring& localNow,
     }
     body += "}]}";
     HttpResponse response;
-    if (!HttpPost(base + L"/chat/completions", ai.apiKey, "application/json", body,
+    const std::wstring endpoint = L"/chat/completions";
+    if (base.size() < endpoint.size() || base.compare(base.size() - endpoint.size(), endpoint.size(), endpoint))
+        base += endpoint;
+    if (!HttpPost(base, key, "application/json", body,
                   &response, &error, true))
         return false;
     std::string content;
-    if (response.status != 200 || !ExtractChatContent(response.body, &content))
+    if (response.status != 200)
     {
-        error = L"AI 请求失败（" + std::to_wstring(response.status) + L"），请检查地址、密钥和模型能力";
+        // Never echo raw provider errors, which can include keys or input.
+        std::string message;
+        TryExtractApiError(response.body, &message);
+        std::transform(message.begin(), message.end(), message.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        error = L"AI（" + std::to_wstring(response.status) + L"）";
+        if (response.status == 401 || response.status == 403)
+            error += L"请检查 API Key 和访问权限";
+        else if (response.status == 402)
+            error += L"请检查账户余额";
+        else if (response.status == 429)
+            error += L"请求过于频繁或额度不足";
+        else if (!jpeg.empty() && (message.find("image") != message.npos || message.find("图片") != message.npos))
+            error += L"请换用图文模型或只输入文字";
+        else if (message.find("model") != message.npos || message.find("模型") != message.npos)
+            error += L"请在设置中核对模型 ID 和权限";
+        else if (response.status == 404)
+            error += L"请核对接口地址";
+        else if (response.status == 400 || response.status == 422)
+            error += L"请核对模型 ID 和输入格式";
+        else
+            error += L"请求失败，请稍后重试";
+        return false;
+    }
+    if (!ExtractChatContent(response.body, &content) || TrimAscii(content).empty())
+    {
+        error = L"未收到有效回复，请检查模型和接口格式";
         return false;
     }
     output = Utf8ToWide(TrimAscii(content));

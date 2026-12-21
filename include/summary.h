@@ -13,6 +13,9 @@ struct AiApiSettings
     std::wstring summaryModel; // e.g. gpt-4o-mini
 };
 
+// Use the same model ID in the settings, import panel and outgoing request.
+std::wstring ResolveDeadlineModel(const std::wstring& baseUrl, const std::wstring& model);
+
 // Optional image is a bounded JPEG, already resized and stripped of metadata.
 bool RequestDeadlineChat(const AiApiSettings& ai, const std::wstring& localNow,
                          const std::wstring& input, const std::string& jpeg,

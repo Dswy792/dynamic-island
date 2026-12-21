@@ -5,6 +5,7 @@
 #include <string>
 
 #include "app_state.h"
+#include "summary.h"
 
 namespace
 {
@@ -97,6 +98,7 @@ bool DeleteValue(HKEY key, const wchar_t* name)
 
 void ValidateSettings(AppSettings& settings)
 {
+    settings.ddlModel = ResolveDeadlineModel(settings.ddlApiBase, settings.ddlModel);
     settings.dateFormat = ClampInt(settings.dateFormat, 0, ISLAND_DATE_COUNT - 1);
     settings.theme = ClampInt(settings.theme, ISLAND_THEME_DARK, ISLAND_THEME_SYSTEM);
     settings.windowSize = ClampInt(settings.windowSize, 0, ISLAND_SIZE_COUNT - 1);
