@@ -78,6 +78,11 @@ void Glyph(HDC dc, RECT r, Icon icon, COLORREF color)
         draw({{4,19},{10,14},{13,16},{17,11},{21,15}}); break;
     case Icon::Plus: draw({{4,12},{20,12}}); draw({{12,4},{12,20}}); break;
     case Icon::Back: draw({{15,5},{8,12},{15,19}}); break;
+    case Icon::Maximize:
+        draw({{6,5},{18,5},{19,6},{19,18},{18,19},{6,19},{5,18},{5,6},{6,5}}); break;
+    case Icon::Restore:
+        draw({{8,5},{8,4},{20,4},{20,16},{19,16}});
+        draw({{4,8},{16,8},{16,20},{4,20},{4,8}}); break;
     case Icon::Close: draw({{5,5},{19,19}}); draw({{5,19},{19,5}}); break;
     case Icon::Check: draw({{4,12},{10,18},{20,6}}); break;
     case Icon::Down: draw({{6,9},{12,15},{18,9}}); break;

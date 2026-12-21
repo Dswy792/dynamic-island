@@ -395,6 +395,59 @@ void TestDeadlines(HWND owner)
     Check(visible(100) && listCount() == 3 && !visible(103), "reopening defaults to all pending tasks");
     extract(L"大后天交报告，明早八点看邮件，后天下午三点讨论");
     Check(listCount() == 6, "longer list scrolls");
+    HWND taskList = GetDlgItem(panel, 100);
+    auto topRow = [&]() { return SendMessageW(taskList, LB_GETTOPINDEX, 0, 0); };
+    auto bounds = [&](int id) {
+        RECT r{};
+        GetWindowRect(GetDlgItem(panel, id), &r);
+        MapWindowPoints(nullptr, panel, reinterpret_cast<POINT*>(&r), 2);
+        return r;
+    };
+    RECT original{};
+    GetClientRect(panel, &original);
+    auto resize = [&](int dw, int dh) {
+        SetWindowPos(panel, nullptr, 0, 0, original.right + dw, original.bottom + dh,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    RECT frame{};
+    GetWindowRect(panel, &frame);
+    Check(SendMessageW(panel, WM_NCHITTEST, 0, MAKELPARAM(frame.right - 2, frame.top + 120)) == HTRIGHT &&
+          SendMessageW(panel, WM_NCHITTEST, 0, MAKELPARAM(frame.left + 120, frame.top + 25)) == HTCAPTION,
+          "resize edge and title drag area accept mouse input");
+    const auto compact = bounds(100);
+    const int rowPixels = static_cast<int>(SendMessageW(taskList, LB_GETITEMHEIGHT, 0, 0));
+    Check(visible(98) && (GetWindowLongW(panel, GWL_STYLE) & WS_THICKFRAME) &&
+          !(GetWindowLongW(taskList, GWL_STYLE) & WS_VSCROLL),
+          "resizable panel replaces the native white scrollbar");
+    SendMessageW(taskList, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA / 2), 0);
+    SendMessageW(taskList, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA / 2), 0);
+    Check(topRow() == 1, "wheel accumulates small trackpad deltas");
+    SendMessageW(taskList, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+    const auto gutter = compact.right + (original.right - compact.right) / 3;
+    SendMessageW(panel, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(gutter, compact.top + rowPixels / 2));
+    SendMessageW(panel, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(gutter, compact.bottom));
+    SendMessageW(panel, WM_LBUTTONUP, 0, MAKELPARAM(gutter, compact.bottom));
+    Check(topRow() == 2 && GetCapture() != panel && listCount() == 6,
+          "dragging the thumb reaches the last row without activating it");
+    resize(130, rowPixels * 3 + 9);
+    const auto large = bounds(100);
+    const auto itemHeight = SendMessageW(taskList, LB_GETITEMHEIGHT, 0, 0);
+    Check(topRow() == 0 && large.right - large.left > compact.right - compact.left &&
+          large.bottom - large.top >= itemHeight * 6 && (large.bottom - large.top) % itemHeight == 0 &&
+          bounds(101).top > large.bottom, "resize exposes whole rows and keeps actions below the list");
+    click(102);
+    std::wstring smartDraft;
+    for (int i = 0; i < 60; ++i) smartDraft += L"待整理的通知\r\n";
+    SetDlgItemTextW(panel, 111, smartDraft.c_str());
+    const auto expanded = bounds(111);
+    resize(0, 0);
+    const auto compactInput = bounds(111);
+    SendDlgItemMessageW(panel, 111, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+    Check(expanded.bottom - expanded.top > compactInput.bottom - compactInput.top &&
+          GetWindowTextLengthW(GetDlgItem(panel, 111)) == static_cast<int>(smartDraft.size()) &&
+          SendDlgItemMessageW(panel, 111, EM_GETFIRSTVISIBLELINE, 0, 0) > 0,
+          "smart input resizes, keeps its draft and scrolls");
+    click(113);
     SendDlgItemMessageW(panel, 100, LB_SETTOPINDEX, 2, 0);
     const auto scrolled = SendDlgItemMessageW(panel, 100, LB_GETITEMDATA, 3, 0);
     Check(Load(file, rows) && scrolled >= 0 && scrolled < static_cast<LRESULT>(rows.size()),

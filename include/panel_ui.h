@@ -11,7 +11,7 @@ struct Palette
 Palette Colors();
 
 enum class Icon { Calendar, Clock, Bell, Screen, Sparkle, Picture, Plus, Back, Close,
-                  Check, Down, Next, Trash, Circle, Undo, Power, Info };
+                  Check, Down, Next, Trash, Circle, Undo, Power, Info, Maximize, Restore };
 void Fill(HDC dc, RECT r, COLORREF color, int radius = 0);
 void Glyph(HDC dc, RECT r, Icon icon, COLORREF color);
 void Label(HDC dc, RECT r, const std::wstring& text, int pixels, COLORREF color,
