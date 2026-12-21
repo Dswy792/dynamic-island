@@ -104,22 +104,46 @@ Countdown FindCountdown(const std::wstring& text, const std::wregex& pattern)
     return {};
 }
 
-std::wstring CountdownTitle(std::wstring line, const Countdown& timer)
+// Only smart imports pass through this boundary. Manual titles and saved
+// tasks must be kept verbatim, including quoted or embedded “我要”.
+std::wstring CleanExtractedTitle(std::wstring_view title)
 {
-    line.erase(timer.start, timer.length);
-    const std::wstring_view separators = L" \r\n\t　，,、:：。！!";
-    auto first = line.find_first_not_of(separators);
-    if (first == line.npos) return {};
-    line = line.substr(first, line.find_last_not_of(separators) - first + 1);
-    for (const auto* prefix : {L"请", L"帮我", L"在", L"提醒我", L"我需要", L"我要", L"我得", L"记得"})
+    constexpr std::wstring_view separators = L" \r\n\t　，,、:：。！!";
+    const auto last = title.find_last_not_of(separators);
+    if (last == title.npos) return {};
+    title = title.substr(0, last + 1);
+    constexpr std::wstring_view prefixes[] = {
+        L"请提醒我", L"请帮我", L"请记得", L"提醒我", L"帮我", L"我需要", L"我要", L"我得", L"记得"
+    };
+    for (;;)
     {
-        if (line.rfind(prefix, 0) != 0) continue;
-        first = line.find_first_not_of(separators, wcslen(prefix));
-        if (first == line.npos) return {};
-        line.erase(0, first);
+        const auto first = title.find_first_not_of(separators);
+        if (first == title.npos) return {};
+        title.remove_prefix(first);
+        if (title.substr(0, 3) == L"我要求" || title.substr(0, 3) == L"我要的") break;
+        const auto it = std::find_if(std::begin(prefixes), std::end(prefixes),
+            [title](std::wstring_view word) { return title.substr(0, word.size()) == word; });
+        if (it == std::end(prefixes)) break;
+        title.remove_prefix(it->size());
     }
-    std::replace(line.begin(), line.end(), L'\t', L' ');
-    return line;
+    return std::wstring(title);
+}
+
+// Strip the time preposition only when attached to a time expression.
+// This keeps the first character of titles such as “在线交作业” intact.
+void EraseTime(std::wstring& line, size_t pos, size_t length)
+{
+    const auto end = pos + length;
+    if (pos && line[pos - 1] == L'在')
+    {
+        --pos;
+        if (pos == 1 && line.front() == L'请') --pos;
+    }
+    size_t after = end;
+    if (line.compare(end, 2, L"之前") == 0) after += 2;
+    else if (end < line.size() && line[end] == L'前' &&
+             line.compare(end, 2, L"前往") != 0 && line.compare(end, 2, L"前端") != 0) ++after;
+    line.erase(pos, after - pos);
 }
 }
 
@@ -285,6 +309,7 @@ bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring&
             t.title = Trim(row.substr(16));
             if (!t.title.empty() && t.title.front() == L'|') t.title = Trim(t.title.substr(1));
         }
+        t.title = CleanExtractedTitle(t.title);
         if (!ValidTask(t) || tasks.size() >= maxTasks)
         {
             error = L"请核对第 " + std::to_wstring(line) + L" 行，格式为 2027-03-01 18:00 | 标题";
@@ -365,7 +390,9 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
         const auto timer = FindCountdown(line, countdown);
         if (timer.length)
         {
-            const auto title = CountdownTitle(line, timer);
+            EraseTime(line, timer.start, timer.length);
+            std::replace(line.begin(), line.end(), L'\t', L' ');
+            const auto title = Trim(line);
             if (timer.seconds <= 0 || title.empty() || title.size() > 150) return {};
             output += L"+" + std::to_wstring(timer.seconds) + L"s | " + title + L"\r\n";
             continue;
@@ -399,7 +426,7 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
             month = _wtoi(d.str(5).c_str());
             day = _wtoi(d.str(6).c_str());
         }
-        line.erase(d.position(), d.length());
+        EraseTime(line, d.position(), d.length());
         int hour = 23, minute = 59;
         if (std::regex_search(line, c, clock))
         {
@@ -410,7 +437,7 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
             if (hour < 12 && (period == L"下午" || period == L"晚上" || period == L"晚" ||
                               (period == L"中午" && hour < 6))) hour += 12;
             if (hour == 12 && period == L"凌晨") hour = 0;
-            line.erase(c.position(), c.length());
+            EraseTime(line, c.position(), c.length());
         }
         if (implicitYear && (month < today.wMonth || (month == today.wMonth && day < today.wDay)))
             ++year;
@@ -419,7 +446,6 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
         const auto first = line.find_first_not_of(L" ：:，,|、-\t");
         if (first == line.npos) continue;
         line = line.substr(first);
-        if (line.rfind(L"前", 0) == 0 && line.size() > 1) line.erase(0, 1);
         if (line.size() > 150) return {};
         std::replace(line.begin(), line.end(), L'\t', L' ');
         output += stamp + L" | " + Trim(line) + L"\r\n";

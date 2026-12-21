@@ -137,6 +137,21 @@ void TestDeadlines(HWND owner)
     Check(ParseRows(ExtractLocal(L"2028 · 03 · 15 18:30 Submit report", now), rows, error) &&
           rows.size() == 1 && rows[0].due == ParseTime(L"2028-03-15 18:30") &&
           rows[0].title == L"Submit report", "OCR date separators and spacing");
+    Check(ParseRows(ExtractLocal(L"明天08:30我要交实验报告", now), rows, error) &&
+          rows.size() == 1 && rows[0].title == L"交实验报告" &&
+          rows[0].due == ParseTime(L"2027-01-01 08:30"), "calendar title loses leading intent only");
+    Check(ParseRows(ExtractLocal(L"我要在明天下午三点前交报告，后天请提醒我：我要交作业", now),
+                    rows, error) && rows.size() == 2 && rows[0].title == L"交报告" &&
+          rows[1].title == L"交作业", "intent before date and stacked request phrases");
+    Check(ParseRows(L"2027-01-01 03:50 | 我要交作业\n+60s | 我要交报告", rows, error, now) &&
+          rows.size() == 2 && rows[0].title == L"交作业" && rows[1].title == L"交报告",
+          "model rows and countdown titles share cleanup");
+    Check(ParseRows(ExtractLocal(L"明天整理《我要放假》；后天在线提交申请；一分钟后请假", now),
+                    rows, error, now) && rows.size() == 3 && rows[0].title == L"整理《我要放假》" &&
+          rows[1].title == L"在线提交申请" && rows[2].title == L"请假",
+          "preserve meaningful words and embedded intent");
+    Check(!ParseRows(ExtractLocal(L"明天我要", now), rows, error),
+          "intent alone cannot create an empty title");
     const auto clickTime = ParseTime(L"2026-12-31 23:59") + 47;
     auto countdown = [&](const std::wstring& input) {
         return ParseRows(ExtractLocal(input, clickTime), rows, error, clickTime);
@@ -259,7 +274,7 @@ void TestDeadlines(HWND owner)
           "home starts with no editor");
     click(101);
     Check(visible(103) && !visible(101) && !visible(109), "new opens a blank editor");
-    SetDlgItemTextW(panel, 103, L"手动测试");
+    SetDlgItemTextW(panel, 103, L"我要手动测试");
     auto select = [&](int id, int value) { SendDlgItemMessageW(panel, id, CB_SETCURSEL, value, 0); };
     SYSTEMTIME picked{};
     Check(DateTime_GetSystemtime(GetDlgItem(panel, 104), &picked) == GDT_VALID &&
@@ -278,7 +293,7 @@ void TestDeadlines(HWND owner)
     click(130); // discard a new preset
     click(113);
     click(108);
-    Check(Load(file, rows) && rows.size() == 1 && rows.front().title == L"手动测试" &&
+    Check(Load(file, rows) && rows.size() == 1 && rows.front().title == L"我要手动测试" &&
           visible(100) && listCount() == 1 && !visible(103), "manual save returns to pending list");
     Check(LocalTime(rows[0].due).substr(11) == L"15:25" &&
           rows[0].notice == std::vector<int>{1440} &&
@@ -335,7 +350,7 @@ void TestDeadlines(HWND owner)
             SendMessageW(panel, WM_TIMER, 1, 0);
         }
     };
-    extract(L"明天下午三点开会，后天18:00交稿，后天18:00交稿");
+    extract(L"明天下午三点我要开会，后天18:00我要交稿，后天18:00交稿");
     Check(Load(file, rows) && rows.size() == 3 && listCount() == 3 && !visible(111) &&
           rows[1].title == L"开会" && rows[2].title == L"交稿",
           "one confirmation extracts, deduplicates and saves multiple tasks");
