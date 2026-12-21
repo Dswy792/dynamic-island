@@ -38,7 +38,7 @@ constexpr int kSubIslandTooltipHeightDip = 34;
 
 // --- v5.4 hover feature row and recording overlays ---------------------------
 // A small pill with up to four feature icons slides out below the main capsule
-// while it is hovered (currently only the "会议 / 视频纪要" icon is enabled).
+// while it is hovered (meeting, rest, timer and deadline reminders).
 // The transparent layered window permanently reserves the area of the row, the
 // countdown and the result message so that hovering never resizes the window
 // (transparent pixels are click-through, so the reserved area stays harmless).

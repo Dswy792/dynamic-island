@@ -14,6 +14,7 @@
 #include "animation.h"
 #include "app_state.h"
 #include "chat_watcher.h"
+#include "deadlines.h"
 #include "island.h"
 #include "layout.h"
 #include "notifications.h"
@@ -68,9 +69,8 @@ bool s_lastNotifyEnable = false;
 
 // --- v5.4 hover feature row -------------------------------------------------
 // Slot 0 = "会议 / 视频纪要", slot 1 = "屏保" (v5.6), slot 2 = "计时器"
-// (v5.7). The layout reserves room for four slots so no geometry changes are
-// needed when more features are added.
-constexpr int kEnabledFeatureSlots = 3;
+// (v5.7), slot 3 = "DDL 提醒".
+constexpr int kEnabledFeatureSlots = 4;
 constexpr UINT kTimerRecordingPulse = 7; // local to the island window
 constexpr UINT kTimerIslandToast = 8;
 constexpr int kRecordingPulseMs = 50;
@@ -127,6 +127,7 @@ void StopRecordingFromUi();
 void ToggleRecordingPause();
 void StartRecordingCountdown(int limitSeconds);
 void OnFeatureSlotClicked(int slot);
+void ShowIslandToast(const std::wstring& text, bool error);
 
 void ApplyDpiAwareness()
 {
@@ -456,7 +457,11 @@ void UpdateAutoHide()
 
     // The screensaver overlay must cover everything: hide the island (and its
     // sub-islands) while it is active, and restore it when the overlay closes.
-    if (IsScreensaverActive())
+    const bool gameFullscreen = IsGameFullscreenActive();
+    const auto reminder = ddl::Tick(gameFullscreen,
+        !s_toastVisible && !s_countdownActive && !IsScreensaverActive() && !IsScreensaverNoticeVisible());
+    if (!reminder.empty()) ShowIslandToast(reminder, false);
+    if (IsScreensaverActive() || ddl::AlertOpen())
     {
         if (!IsIslandHiddenTarget())
         {
@@ -480,7 +485,6 @@ void UpdateAutoHide()
         return;
     }
 
-    const bool gameFullscreen = IsGameFullscreenActive();
     const bool otherFullscreen = !gameFullscreen && IsFullscreenAppActive();
     static bool s_lastOtherFullscreen = false;
 
@@ -1155,6 +1159,12 @@ void ShowRecordingFlow()
 
 void OnFeatureSlotClicked(int slot)
 {
+    if (slot == 3)
+    {
+        ClearIslandHover();
+        ddl::Show();
+        return;
+    }
     if (slot == 2)
     {
         // v5.7: open / focus the timer panel and hide the hover row.
@@ -1240,6 +1250,8 @@ void ForceHoverRowForTest()
         hoveredSlot = 1;
     else if (wcsstr(GetCommandLineW(), L"--test-hover-timer") != nullptr)
         hoveredSlot = 2;
+    else if (wcsstr(GetCommandLineW(), L"--test-hover-ddl") != nullptr)
+        hoveredSlot = 3;
     s_hoveredFeatureSlot = hoveredSlot;
     SetFeatureRowInfo(kEnabledFeatureSlots, hoveredSlot);
     FinishIslandAnimation();
@@ -1520,7 +1532,7 @@ LRESULT CALLBACK IslandWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             ++s_contentTickCount;
             if ((s_contentTickCount % 25) == 0)
                 RefreshSystemThemeCache();
-            ScreensaverOnTick();
+            if (!ddl::AlertOpen()) ScreensaverOnTick();
             RenderIslandFrame(false);
             return 0;
         case kTimerAutoHide:
@@ -1777,6 +1789,7 @@ LRESULT CALLBACK IslandWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         s_countdownActive = false;
         s_recordingPulseTimerRunning = false;
         s_toastTimerRunning = false;
+        ddl::Shutdown();
         ShutdownScreensaver();
         ShutdownTimerWindow();
         // Best effort: let the recorder finalise the audio file on exit.
@@ -2047,6 +2060,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     SetFeatureRowInfo(kEnabledFeatureSlots, -1);
     InitScreensaver(g_hwnd);
     InitTimerWindow(g_hwnd);
+    ddl::Init(g_hwnd);
 
     s_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     s_lastInsideTick = GetTickCount64();
@@ -2119,6 +2133,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     MSG message = {};
     while (GetMessageW(&message, nullptr, 0, 0) > 0)
     {
+        if (ddl::FilterMessage(message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }

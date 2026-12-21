@@ -3,7 +3,7 @@
 #include <windows.h>
 
 // Modeless, fully custom-drawn settings window (GDI+ layered window).
-void ShowSettingsDialog(HWND owner);
+void ShowSettingsDialog(HWND owner, bool showAi = false);
 
 // Close the window. When applyChanges is true the pending values are applied
 // (equivalent to pressing Apply); otherwise they are discarded.

@@ -1,0 +1,371 @@
+#include "deadlines.h"
+
+#include <algorithm>
+#include <cwctype>
+#include <sstream>
+#include <string_view>
+#include <regex>
+
+namespace ddl
+{
+namespace
+{
+constexpr Time ticks = 10000000;
+constexpr size_t maxTasks = 1000;
+std::wstring Trim(const std::wstring& s)
+{
+    const auto first = s.find_first_not_of(L" \r\n\t　");
+    return first == s.npos ? L"" : s.substr(first, s.find_last_not_of(L" \r\n\t　") - first + 1);
+}
+
+Time Seconds(FILETIME ft)
+{
+    return ((static_cast<Time>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) / ticks;
+}
+
+SYSTEMTIME Local(Time t)
+{
+    SYSTEMTIME utc{}, local{};
+    const auto value = static_cast<ULONGLONG>(t) * ticks;
+    const FILETIME ft{static_cast<DWORD>(value), static_cast<DWORD>(value >> 32)};
+    if (FileTimeToSystemTime(&ft, &utc))
+        SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local);
+    return local;
+}
+
+std::wstring Stamp(int year, int month, int day, int hour, int minute)
+{
+    wchar_t text[48]{};
+    swprintf_s(text, L"%04d-%02d-%02d %02d:%02d", year, month, day, hour, minute);
+    return text;
+}
+
+bool Number(const std::wstring& s, Time& n)
+{
+    if (s.empty() || s.size() > 12 || s.find_first_not_of(L"0123456789") != s.npos)
+        return false;
+    n = _wtoi64(s.c_str());
+    return true;
+}
+
+int ClockNumber(const std::wstring& value)
+{
+    if (value.empty()) return 0;
+    if (iswdigit(value.front())) return _wtoi(value.c_str());
+    int n = 0;
+    for (auto c : value)
+    {
+        if (c == L'十') n = n ? n * 10 : 10;
+        else n += c == L'两' ? 2 : static_cast<int>(std::wstring_view(L"零一二三四五六七八九").find(c));
+    }
+    return n;
+}
+}
+
+Time Now()
+{
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    return Seconds(ft);
+}
+
+std::wstring LocalTime(Time t)
+{
+    const auto dt = Local(t);
+    return Stamp(dt.wYear, dt.wMonth, dt.wDay, dt.wHour, dt.wMinute);
+}
+
+Time ParseTime(const std::wstring& text)
+{
+    SYSTEMTIME wall{}, utc{};
+    FILETIME ft{};
+    if (text.size() != 16 ||
+        swscanf_s(text.c_str(), L"%4hu-%2hu-%2hu %2hu:%2hu", &wall.wYear,
+                  &wall.wMonth, &wall.wDay, &wall.wHour, &wall.wMinute) != 5 ||
+        wall.wYear < 1970 || wall.wYear > 9999 || !SystemTimeToFileTime(&wall, &ft) ||
+        !TzSpecificLocalTimeToSystemTime(nullptr, &wall, &utc) ||
+        !SystemTimeToFileTime(&utc, &ft))
+        return 0;
+    const Time value = Seconds(ft);
+    // Reject invalid dates and local clock times skipped by daylight saving.
+    return LocalTime(value) == text ? value : 0;
+}
+
+std::wstring Remaining(Time seconds)
+{
+    if (seconds == 0)
+        return L"现在截止";
+    Time minutes = (std::abs(seconds) + 59) / 60;
+    std::wstring s = seconds < 0 ? L"已逾期 " : L"还剩 ";
+    if (minutes >= 1440)
+        s += std::to_wstring(minutes / 1440) + L"天";
+    if (minutes / 60 % 24)
+        s += std::to_wstring(minutes / 60 % 24) + L"小时";
+    if (minutes < 1440 && minutes % 60)
+        s += std::to_wstring(minutes % 60) + L"分钟";
+    return s;
+}
+
+std::wstring FormatOffsets(const std::vector<int>& minutes)
+{
+    std::wstring s;
+    for (int m : minutes)
+    {
+        if (!s.empty()) s += L", ";
+        if (m == 0) s += L"0m";
+        else if (m % 1440 == 0) s += std::to_wstring(m / 1440) + L"d";
+        else if (m % 60 == 0) s += std::to_wstring(m / 60) + L"h";
+        else s += std::to_wstring(m) + L"m";
+    }
+    return s;
+}
+
+bool ParseOffsets(std::wstring text, std::vector<int>& minutes)
+{
+    minutes.clear();
+    const bool disabled = Trim(text).empty();
+    for (auto& c : text)
+        if (c == L',' || c == L'，' || c == L'、' || c == L';' || c == L'；') c = L' ';
+    std::wistringstream stream(text);
+    std::wstring token;
+    while (stream >> token)
+    {
+        auto pos = token.find_first_not_of(L"0123456789");
+        Time value;
+        if (!Number(token.substr(0, pos), value)) return false;
+        const std::wstring unit = pos == token.npos ? L"" : token.substr(pos);
+        if (unit == L"d" || unit == L"D" || unit == L"天") value *= 1440;
+        else if (unit == L"h" || unit == L"H" || unit == L"小时") value *= 60;
+        else if (unit != L"m" && unit != L"M" && unit != L"分钟" && unit != L"分" && !unit.empty())
+            return false;
+        if (value > 525600 || minutes.size() >= 16) return false;
+        minutes.push_back(static_cast<int>(value));
+    }
+    std::sort(minutes.rbegin(), minutes.rend());
+    minutes.erase(std::unique(minutes.begin(), minutes.end()), minutes.end());
+    return !minutes.empty() || disabled;
+}
+
+bool ValidTask(const Task& task)
+{
+    return task.due > 0 && task.due < 265046774400LL && task.delivered >= 0 &&
+           task.delivered <= task.due && !Trim(task.title).empty() &&
+           task.title.size() <= 150 && task.title.find_first_of(L"\t\r\n") == std::wstring::npos &&
+           task.title.find(L'\0') == std::wstring::npos &&
+           (!task.notice.empty() || !task.fullscreen.empty());
+}
+
+void Arm(Task& task, Time now)
+{
+    // Skip past notice times on creation, but immediately flag a task already
+    // inside its urgent window. Acknowledging this does not consume later alerts.
+    task.delivered = std::min(task.due, now - 1);
+    for (int minutes : task.fullscreen)
+    {
+        const Time at = task.due - minutes * 60LL;
+        if (at <= now && task.due > now)
+            task.delivered = std::min(task.delivered, at - 1);
+    }
+}
+
+Event Pending(const Task& task, Time now)
+{
+    Event result;
+    if (task.done) return result;
+    for (bool full : {false, true})
+        for (int minutes : (full ? task.fullscreen : task.notice))
+        {
+            const Time at = task.due - minutes * 60LL;
+            if (at > task.delivered && at <= now)
+            {
+                result.at = std::max(result.at, at);
+                result.fullscreen |= full;
+            }
+        }
+    return result;
+}
+
+bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring& error)
+{
+    tasks.clear();
+    std::wistringstream stream(rows);
+    std::wstring row;
+    int line = 0;
+    while (std::getline(stream, row))
+    {
+        ++line;
+        row = Trim(row);
+        if (row.empty()) continue;
+        Task t;
+        if (row.size() > 16)
+        {
+            t.due = ParseTime(row.substr(0, 16));
+            t.title = Trim(row.substr(16));
+            if (!t.title.empty() && t.title.front() == L'|') t.title = Trim(t.title.substr(1));
+        }
+        if (!ValidTask(t) || tasks.size() >= maxTasks)
+        {
+            error = L"请核对第 " + std::to_wstring(line) + L" 行，格式为 2027-03-01 18:00 | 标题";
+            tasks.clear();
+            return false;
+        }
+        tasks.push_back(std::move(t));
+    }
+    if (tasks.empty()) error = L"没有可添加的任务";
+    return !tasks.empty();
+}
+
+// Offline parser for short Chinese notices. Keep it lazy so the clock alone
+// does not compile patterns or start OCR. Ambiguous dates stay in the preview.
+std::wstring ExtractLocal(const std::wstring& input, Time now)
+{
+    const std::wregex date(LR"((今天|今日|明天|明日|后天|大后天)|((?:下|本|这)?(?:周|星期)([一二三四五六日天]))|(?:([0-9]{4})[-年./])?([0-9]{1,2})[-月./]([0-9]{1,2})[日号]?)");
+    const std::wregex clock(LR"((凌晨|早上|上午|中午|下午|晚上|晚)?\s{0,3}([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})(?:[:：]([0-9]{1,2})|[点时]([0-9]{1,2}|[零一二两三四五六七八九十]{1,3}|半)?分?))");
+    const auto today = Local(now);
+    std::wstring source = input;
+    for (auto& c : source)
+    {
+        if (c == L'；' || c == L';' || c == L'。') c = L'\n';
+        if (c >= L'０' && c <= L'９') c = L'0' + (c - L'０');
+    }
+    // Split comma-separated tasks only when both sides contain a date.
+    bool hasDate = false;
+    for (size_t start = 0; start < source.size();)
+    {
+        const auto end = source.find_first_of(L"\n，,", start);
+        const bool dated = std::regex_search(source.substr(start, end - start), date);
+        if (hasDate && dated) source[start - 1] = L'\n';
+        if (end == source.npos) break;
+        hasDate = source[end] != L'\n' && (hasDate || dated);
+        start = end + 1;
+    }
+    std::wistringstream lines(source);
+    std::wstring line, output;
+    while (std::getline(lines, line))
+    {
+        std::wsmatch d, c;
+        if (!std::regex_search(line, d, date)) continue;
+        int year = today.wYear, month = today.wMonth, day = today.wDay;
+        bool implicitYear = false;
+        if (d[1].matched || d[2].matched)
+        {
+            int shift = 0;
+            const auto word = d.str();
+            if (d[1].matched)
+                shift = word[0] == L'明' ? 1 : word == L"大后天" ? 3 : word == L"后天" ? 2 : 0;
+            else
+            {
+                const auto weekday = std::wstring(L"一二三四五六日天").find(d.str(3));
+                shift = std::min<int>(6, static_cast<int>(weekday)) - (today.wDayOfWeek + 6) % 7;
+                if (word[0] == L'下' || (shift < 0 && word[0] != L'本' && word[0] != L'这'))
+                    shift += 7;
+            }
+            const auto target = Local(ParseTime(Stamp(year, month, day, 12, 0)) + shift * 86400LL);
+            year = target.wYear;
+            month = target.wMonth;
+            day = target.wDay;
+        }
+        else
+        {
+            implicitYear = !d[4].matched;
+            if (!implicitYear) year = _wtoi(d.str(4).c_str());
+            month = _wtoi(d.str(5).c_str());
+            day = _wtoi(d.str(6).c_str());
+        }
+        line.erase(d.position(), d.length());
+        int hour = 23, minute = 59;
+        if (std::regex_search(line, c, clock))
+        {
+            hour = ClockNumber(c.str(2));
+            minute = c[3].matched ? _wtoi(c.str(3).c_str()) :
+                     c.str(4) == L"半" ? 30 : ClockNumber(c.str(4));
+            const auto period = c.str(1);
+            if (hour < 12 && (period == L"下午" || period == L"晚上" || period == L"晚" ||
+                              (period == L"中午" && hour < 6))) hour += 12;
+            if (hour == 12 && period == L"凌晨") hour = 0;
+            line.erase(c.position(), c.length());
+        }
+        if (implicitYear && (month < today.wMonth || (month == today.wMonth && day < today.wDay)))
+            ++year;
+        const auto stamp = Stamp(year, month, day, hour, minute);
+        line = Trim(line);
+        const auto first = line.find_first_not_of(L" ：:，,|、-\t");
+        if (first == line.npos) continue;
+        line = line.substr(first);
+        if (line.rfind(L"前", 0) == 0 && line.size() > 1) line.erase(0, 1);
+        if (line.size() > 150) continue;
+        std::replace(line.begin(), line.end(), L'\t', L' ');
+        output += stamp + L" | " + Trim(line) + L"\r\n";
+    }
+    return output;
+}
+
+// One bounded UTF-16 file, replaced only after the new snapshot is flushed.
+// No database service or open file handle while idle.
+bool Save(const std::wstring& path, const std::vector<Task>& tasks)
+{
+    if (path.empty() || tasks.size() > maxTasks) return false;
+    std::wstring data = L"\xFEFF" L"DDL1\n";
+    for (const auto& t : tasks)
+    {
+        if (!ValidTask(t)) return false;
+        data += std::to_wstring(t.due) + L"\t" + std::to_wstring(t.delivered) + L"\t" +
+                (t.done ? L"1\t" : L"0\t") + FormatOffsets(t.notice) + L"\t" +
+                FormatOffsets(t.fullscreen) + L"\t" + t.title + L"\n";
+    }
+    const std::wstring temp = path + L".tmp";
+    HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const DWORD bytes = static_cast<DWORD>(data.size() * sizeof(wchar_t));
+    const bool ok = WriteFile(f, data.data(), bytes, &written, nullptr) &&
+                    bytes == written && FlushFileBuffers(f);
+    CloseHandle(f);
+    if (ok && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    DeleteFileW(temp.c_str());
+    return false;
+}
+
+bool Load(const std::wstring& path, std::vector<Task>& tasks)
+{
+    if (path.empty()) return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > 2 * 1024 * 1024 ||
+        size.LowPart % 2 != 0)
+    {
+        CloseHandle(f);
+        return false;
+    }
+    std::wstring data(size.LowPart / 2, L'\0');
+    DWORD read = 0;
+    const bool ok = ReadFile(f, data.data(), size.LowPart, &read, nullptr) && read == size.LowPart;
+    CloseHandle(f);
+    if (!ok || data.back() != L'\n') return false;
+    std::wistringstream lines(data);
+    std::wstring line;
+    if (!std::getline(lines, line) || line != L"\xFEFF" L"DDL1") return false;
+    std::vector<Task> loaded;
+    while (std::getline(lines, line))
+    {
+        Task t;
+        std::wistringstream fields(line);
+        std::wstring v[6];
+        for (auto& item : v)
+            if (!std::getline(fields, item, L'\t')) return false;
+        t.title = v[5];
+        t.done = v[2] == L"1";
+        if (!fields.eof() || !Number(v[0], t.due) || !Number(v[1], t.delivered) ||
+            (!t.done && v[2] != L"0") || !ParseOffsets(v[3], t.notice) ||
+            !ParseOffsets(v[4], t.fullscreen) || !ValidTask(t) || loaded.size() >= maxTasks)
+            return false;
+        loaded.push_back(std::move(t));
+    }
+    tasks.swap(loaded);
+    return true;
+}
+}

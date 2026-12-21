@@ -741,6 +741,25 @@ void DrawStopwatchGlyph(Graphics& graphics, const RectF& iconRect, COLORREF colo
                                      dotRadius * 2.0f, dotRadius * 2.0f));
 }
 
+// Calendar with two binding tabs and a check mark.
+void DrawDeadlineGlyph(Graphics& g, const RectF& box, COLORREF color, BYTE alpha)
+{
+    const auto state = g.Save();
+    g.TranslateTransform(box.X, box.Y);
+    g.ScaleTransform(box.Width / 20.f, box.Height / 20.f);
+    Pen line(GdiColor(color, alpha), 1.65f);
+    line.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+    auto frame = CreateRoundedRectPath(RectF(2, 4, 16, 14), 3.f);
+    g.DrawPath(&line, frame);
+    delete frame;
+    g.DrawLine(&line, 6.f, 2.f, 6.f, 5.5f);
+    g.DrawLine(&line, 14.f, 2.f, 14.f, 5.5f);
+    g.DrawLine(&line, 2.f, 8.f, 18.f, 8.f);
+    g.DrawLine(&line, 7.f, 12.6f, 9.f, 14.5f);
+    g.DrawLine(&line, 9.f, 14.5f, 13.f, 10.8f);
+    g.Restore(state);
+}
+
 void DrawFeatureRow(Graphics& graphics, const IslandClusterGeometry& geometry,
                     const ThemePalette& palette, REAL dpiScale, float progress,
                     int hoveredSlot)
@@ -792,6 +811,8 @@ void DrawFeatureRow(Graphics& graphics, const IslandClusterGeometry& geometry,
             DrawMoonGlyph(graphics, iconRect, palette.islandText, alpha);
         else if (i == 2)
             DrawStopwatchGlyph(graphics, iconRect, palette.islandText, alpha);
+        else if (i == 3)
+            DrawDeadlineGlyph(graphics, iconRect, palette.islandText, alpha);
         else
             DrawVideoGlyph(graphics, iconRect, palette.islandText, alpha);
     }

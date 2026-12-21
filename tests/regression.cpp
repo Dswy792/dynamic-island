@@ -2,6 +2,9 @@
 // registering a tray icon, requesting notification access or recording audio.
 #include <windows.h>
 #include <gdiplus.h>
+#include <psapi.h>
+#include "deadlines.h"
+#include "deadline_input.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +62,128 @@ BOOL CALLBACK CheckMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM)
           cluster.capsule.right <= area.right && GetIslandClusterTriggerRect().top == area.top,
           "custom position, capsule and reveal area share a monitor");
     return TRUE;
+}
+
+SIZE_T PrivateBytes()
+{
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
+                         sizeof(memory));
+    return memory.PrivateUsage / 1024;
+}
+
+void TestDeadlines(HWND owner)
+{
+    using namespace ddl;
+    const auto now = ParseTime(L"2026-12-31 15:00");
+    Check(now && LocalTime(now) == L"2026-12-31 15:00" && !ParseTime(L"2026-02-29 13:00") &&
+          !ParseTime(L"2026-12-30 24:00"), "local calendar round trip and invalid dates");
+    std::wstring error;
+    std::vector<Task> rows;
+    const auto parsed = ExtractLocal(L"明天下午3点交报告，后天18:30做展示\n下周一交稿", now);
+    Check(ParseRows(parsed, rows, error) && rows.size() == 3 &&
+          rows[0].due == ParseTime(L"2027-01-01 15:00") && rows[0].title == L"交报告" &&
+          rows[1].due == ParseTime(L"2027-01-02 18:30") &&
+          rows[2].due == ParseTime(L"2027-01-04 23:59"), "offline multi-task extraction across year end");
+    Check(!ParseRows(L"2027-02-01 12:00 | A\ninvalid", rows, error) && rows.empty(),
+          "invalid preview rejects the entire import");
+    Check(ParseRows(ExtractLocal(L"明天下午两点半前发初稿", now), rows, error) &&
+          rows[0].due == ParseTime(L"2027-01-01 14:30") && rows[0].title == L"发初稿",
+          "Chinese clock numerals and half hours");
+    std::vector<int> m;
+    Check(ParseOffsets(L"1天，12h,30分钟 30m", m) && m == std::vector<int>({1440,720,30}) &&
+          !ParseOffsets(L"-1h", m) && !ParseOffsets(L"1week", m), "custom offsets and validation");
+
+    Task t;
+    t.title = L"交报告";
+    t.due = now + 2 * 86400;
+    Arm(t, now);
+    Check(!Pending(t, t.due - 86401).at, "no premature reminder");
+    for (const int hours : {24, 12, 2, 1})
+    {
+        const auto at = t.due - hours * 3600;
+        const auto e = Pending(t, at);
+        Check(e.at == at && e.fullscreen == (hours <= 2), "default reminder boundary and display mode");
+        t.delivered = e.at;
+        Check(!Pending(t, at).at, "no duplicate after delivery");
+    }
+    t.delivered = 0;
+    Check(Pending(t, t.due + 60).fullscreen && Pending(t, t.due + 60).at == t.due - 3600,
+          "missed reminders coalesce and retain fullscreen priority past due");
+    t.done = true;
+    Check(!Pending(t, t.due).at, "completed tasks stay silent");
+    t.done = false;
+    t.due = Now() + 1800;
+    Arm(t, Now());
+    Check(Pending(t, Now()).fullscreen, "new urgent deadline is not silently skipped");
+
+    const auto file = L"builds\\ddl-test-" + std::to_wstring(GetCurrentProcessId()) + L".tsv";
+    Check(Save(file, {t}) && Load(file, rows) && rows.size() == 1 &&
+          rows[0].title == t.title && rows[0].fullscreen == t.fullscreen,
+          "deadline snapshot preserves unicode and offsets");
+    Init(owner, file);
+    Check(Tick(true, true).empty() && !AlertOpen(), "game defers alert");
+    Shutdown();
+    Init(owner, file);
+    Tick(false, true);
+    Check(AlertOpen(), "deferred alert opens on first non-game tick after restart");
+    Tick(true, true);
+    Check(!AlertOpen(), "a game hides unacknowledged alert");
+    Tick(false, true);
+    HWND alert = TestWindow(L"DynamicIslandDeadlineAlert");
+    Check(alert && IsWindowVisible(alert), "fullscreen alert returns after leaving game");
+    SendMessageW(alert, WM_CLOSE, 0, 0);
+    Shutdown();
+    Init(owner, file);
+    Check(Tick(false, true).empty() && !AlertOpen(), "acknowledgement survives restart");
+    Shutdown();
+
+    t.due = Now() + 720 * 60;
+    t.delivered = t.due - 86400;
+    Check(Save(file, {t}), "store ordinary reminder");
+    Init(owner, file);
+    Check(Tick(false, false).empty() && !AlertOpen(), "busy toast slot defers normal notice");
+    Shutdown();
+    Init(owner, file);
+    Check(Tick(false, true).find(t.title) != std::wstring::npos &&
+          Tick(false, true).empty(), "normal reminder delivered once");
+    Shutdown();
+    DeleteFileW(file.c_str());
+
+    const auto baseline = PrivateBytes();
+    Init(owner, file);
+    const auto idle = PrivateBytes();
+    Show();
+    HWND panel = TestWindow(L"DynamicIslandDeadlines");
+    Check(panel && IsWindowVisible(panel), "deadline panel opens");
+    const auto shown = PrivateBytes();
+    SetDlgItemTextW(panel, 103, L"手动测试");
+    SetDlgItemTextW(panel, 104, LocalTime(Now() + 172800).c_str());
+    SendDlgItemMessageW(panel, 108, BM_CLICK, 0, 0);
+    Check(Load(file, rows) && rows.size() == 1 && rows.front().title == L"手动测试",
+          "manual editor creates a persisted task");
+    SendDlgItemMessageW(panel, 109, BM_CLICK, 0, 0);
+    Check(Load(file, rows) && rows.front().done, "mark complete persists");
+    SendDlgItemMessageW(panel, 102, BM_CLICK, 0, 0);
+    SetDlgItemTextW(panel, 116, (LocalTime(Now() + 86400) + L" | 批量任务\r\n" +
+        LocalTime(Now() + 86400) + L" | 第二项").c_str());
+    SendDlgItemMessageW(panel, 117, BM_CLICK, 0, 0);
+    Check(Load(file, rows) && rows.size() == 3, "batch import adds multiple tasks");
+    Shutdown();
+    std::printf("DDL private KiB baseline=%zu idle=%zu panel=%zu closed=%zu\n",
+                baseline, idle, shown, PrivateBytes());
+    DeleteFileW(file.c_str());
+
+    HBITMAP bmp = CreateBitmap(32, 32, 1, 32, nullptr);
+    std::string jpeg;
+    const bool ok = PrepareImage({}, bmp, jpeg);
+    DeleteObject(bmp);
+    Check(ok && jpeg.size() > 2 && static_cast<unsigned char>(jpeg[0]) == 0xff &&
+          static_cast<unsigned char>(jpeg[1]) == 0xd8, "clipboard bitmap encodes as bounded JPEG");
+    std::wstring result;
+    Check(!RequestDeadlineChat({L"https://example.invalid/v1", {}, {}, L"test"},
+          LocalTime(now), L"test", jpeg, result, error) && !error.empty(),
+          "missing cloud key rejected before network access");
 }
 
 void TestLayout()
@@ -172,10 +297,13 @@ int main()
     Check(owner != nullptr, "test owner created");
     InitIslandLayout(owner);
     InitIslandAnimation(owner);
+    const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    TestDeadlines(owner);
     TestLayout();
     TestRecordingDialog(owner);
     TestTimers(owner);
     DestroyWindow(owner);
     Gdiplus::GdiplusShutdown(token);
+    if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }

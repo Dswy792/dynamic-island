@@ -1749,6 +1749,7 @@ public:
     void Close(bool applyChanges);
     void Repaint();
     void ReloadPending();
+    void ShowAiPage() { SetPage(2); }
 
 private:
     static bool EnsureClass();
@@ -2929,7 +2930,7 @@ void SettingsWindow::DrawMeetingPage(Painter& painter)
         StringAlignmentNear, StringAlignmentCenter, true);
 
     // --- AI service card ---------------------------------------------------
-    DrawCard(painter, layout.aiCard, L"AI 服务");
+    DrawCard(painter, layout.aiCard, L"AI 服务  ·  纪要与 DDL 共用");
     static const wchar_t* const kFieldLabels[kTextFieldCount] = {
         L"API 地址", L"API Key", L"语音识别模型", L"摘要模型"};
     for (int index = 0; index < kTextFieldCount; ++index)
@@ -2947,7 +2948,7 @@ void SettingsWindow::DrawMeetingPage(Painter& painter)
 
     // --- Hint lines under the cards ---------------------------------------
     painter.Text(
-        L"录音仅用于实时 AI 转写，不保存音频文件；结果保存为文字纪要（Markdown + TXT）。",
+        L"DDL 的 AI 整理使用摘要模型。要识别图片，请选择支持图文输入的模型。",
         RectF(layout.pageHint.X, layout.pageHint.Y, layout.pageHint.Width,
               layout.pageHint.Height * 0.5f),
         9.5f, false, palette.panelTextSecondary, 255, StringAlignmentNear,
@@ -4561,7 +4562,7 @@ SettingsWindow& SettingsWindowInstance()
 }
 } // namespace
 
-void ShowSettingsDialog(HWND owner)
+void ShowSettingsDialog(HWND owner, bool showAi)
 {
     if (!SettingsWindowInstance().Create(owner))
         return;
@@ -4570,6 +4571,7 @@ void ShowSettingsDialog(HWND owner)
     if (hwnd == nullptr)
         return;
 
+    if (showAi) SettingsWindowInstance().ShowAiPage();
     if (IsWindowVisible(hwnd) == FALSE)
         ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);

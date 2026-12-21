@@ -13,6 +13,11 @@ struct AiApiSettings
     std::wstring summaryModel; // e.g. gpt-4o-mini
 };
 
+// Optional image is a bounded JPEG, already resized and stripped of metadata.
+bool RequestDeadlineChat(const AiApiSettings& ai, const std::wstring& localNow,
+                         const std::wstring& input, const std::string& jpeg,
+                         std::wstring& output, std::wstring& error);
+
 // Detailed outcome of a transcription / summary run. The transcript is written
 // chunk by chunk (flushed to disk after every successful chunk), so a later
 // failure never loses already transcribed speech.
