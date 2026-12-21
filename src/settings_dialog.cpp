@@ -30,6 +30,7 @@
 // "Apply"/"OK" is pressed.
 
 #include "settings_dialog.h"
+#include "panel_ui.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -3733,11 +3734,9 @@ void SettingsWindow::PerformAction(int id)
     case kIdExitApp:
     {
         RepaintControl(kIdExitApp); // drop the pressed state before the dialog
-        const int choice = MessageBoxW(
-            m_hwnd,
-            L"确定要退出灵动岛吗？\n\n退出后时间胶囊将从桌面消失，设置会保留。",
-            L"退出程序", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
-        if (choice == IDYES)
+        if (panelui::Prompt(m_hwnd, L"退出灵动岛？",
+                L"退出后暂停待办提醒，正在运行的计时器将清空。设置和待办会保留。",
+                L"退出", panelui::Icon::Power, true))
             RequestApplicationExit();
         return;
     }

@@ -6,6 +6,8 @@
 #include <psapi.h>
 #include "deadlines.h"
 #include "deadline_input.h"
+#include "panel_ui.h"
+#include "theme.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +77,10 @@ SIZE_T PrivateBytes()
 
 // Keep the real controls and visibility checks without putting a test
 // reminder over the user's desktop. Only hook windows on this test thread.
+int promptAnswer = IDCANCEL;
+int promptCount = 0;
+bool themedButtons = true;
+
 LRESULT CALLBACK PositionTestWindow(int code, WPARAM wp, LPARAM lp)
 {
     if (code == HCBT_CREATEWND)
@@ -84,6 +90,20 @@ LRESULT CALLBACK PositionTestWindow(int code, WPARAM wp, LPARAM lp)
         {
             create->x = GetSystemMetrics(SM_XVIRTUALSCREEN) - 20000;
             create->y = GetSystemMetrics(SM_YVIRTUALSCREEN) - 20000;
+        }
+    }
+    if (code == HCBT_ACTIVATE)
+    {
+        HWND window = reinterpret_cast<HWND>(wp);
+        wchar_t name[32]{};
+        GetClassNameW(window, name, 32);
+        if (wcscmp(name, L"#32770") == 0)
+        {
+            ++promptCount;
+            for (int id : {IDOK, IDCANCEL})
+                themedButtons &= (GetWindowLongW(GetDlgItem(window, id), GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW;
+            SetWindowPos(window, nullptr, -20000, -20000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+            PostMessageW(GetDlgItem(window, promptAnswer), BM_CLICK, 0, 0);
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
@@ -187,11 +207,29 @@ void TestDeadlines(HWND owner)
     auto visible = [&](int id) { return IsWindowVisible(GetDlgItem(panel, id)) != FALSE; };
     auto click = [&](int id) { SendDlgItemMessageW(panel, id, BM_CLICK, 0, 0); };
     auto listCount = [&]() { return SendDlgItemMessageW(panel, 100, LB_GETCOUNT, 0, 0); };
-    auto openFirst = [&]() {
-        SendDlgItemMessageW(panel, 100, LB_SETCURSEL, 0, 0);
-        SendMessageW(panel, WM_COMMAND, MAKEWPARAM(100, LBN_SELCHANGE),
-                     reinterpret_cast<LPARAM>(GetDlgItem(panel, 100)));
+    auto rowClick = [&](int row, int side, bool dragOut = false) {
+        HWND list = GetDlgItem(panel, 100);
+        RECT rect{};
+        SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&rect));
+        const int x = side < 0 ? 12 : side > 0 ? rect.right - 12 : rect.right / 2;
+        const LPARAM pt = MAKELPARAM(x, (rect.top + rect.bottom) / 2);
+        SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+        SendMessageW(list, WM_LBUTTONUP, 0, dragOut ? MAKELPARAM(12, rect.bottom + 8) : pt);
     };
+    const auto theme = g_settings.theme;
+    g_settings.theme = ISLAND_THEME_DARK;
+    RefreshTheme();
+    const auto dark = panelui::Colors();
+    g_settings.theme = ISLAND_THEME_LIGHT;
+    RefreshTheme();
+    const auto light = panelui::Colors();
+    g_settings.theme = ISLAND_THEME_SYSTEM;
+    RefreshTheme();
+    Check(dark.bg != light.bg && dark.text != light.text &&
+          panelui::Colors().bg == (IsSystemThemeLight() ? light.bg : dark.bg),
+          "deadline controls follow dark, light and system modes");
+    g_settings.theme = theme;
+    RefreshTheme();
     Check(visible(101) && visible(102) && !visible(103) && !visible(111) && listCount() == 0,
           "home starts with no editor");
     click(101);
@@ -221,13 +259,45 @@ void TestDeadlines(HWND owner)
           rows[0].notice == std::vector<int>{1440} &&
           rows[0].fullscreen == std::vector<int>({120, 60, 45}),
           "time dropdowns, quick toggles, custom duration and cancellation persist correctly");
-    openFirst();
+    rowClick(0, -1, true);
+    Check(listCount() == 1 && !visible(103), "dragging out cancels the row action");
+    rowClick(0, -1);
+    Check(promptCount == 0 && listCount() == 0 && visible(99) &&
+          Load(file, rows) && rows[0].done, "one click checks a task without confirmation");
+    click(99);
+    Check(listCount() == 1 && !visible(99) && Load(file, rows) && !rows[0].done,
+          "undo completion restores pending item");
+    rowClick(0, 1);
+    Check(promptCount == 1 && listCount() == 1 && !visible(99) && !visible(103),
+          "cancelled delete leaves the task intact");
+    promptAnswer = IDOK;
+    rowClick(0, 1);
+    Check(promptCount == 2 && listCount() == 0 && visible(99) && Load(file, rows) && rows.empty(),
+          "confirmed row delete persists");
+    click(99);
+    Check(Load(file, rows) && rows.size() == 1 && !rows[0].done &&
+          rows[0].fullscreen == std::vector<int>({120, 60, 45}) &&
+          LocalTime(rows[0].due).substr(11) == L"15:25",
+          "undo deletion preserves time and custom reminders");
+    rowClick(0, 0);
     Check(visible(109) && !visible(100), "opening an existing item shows completion action");
+    promptAnswer = IDCANCEL;
+    SetDlgItemTextW(panel, 103, L"暂未保存的修改");
+    click(110);
+    wchar_t draft[32]{};
+    GetDlgItemTextW(panel, 103, draft, 32);
+    Check(visible(103) && wcscmp(draft, L"暂未保存的修改") == 0 && themedButtons,
+          "themed confirmation preserves editor draft on cancel");
+    promptAnswer = IDOK;
     click(109);
     Check(Load(file, rows) && rows.front().done && listCount() == 0, "completion removes pending item");
     click(114);
     Check(listCount() == 1, "completed items can be viewed separately");
-    openFirst();
+    rowClick(0, 1);
+    click(99);
+    Check(Load(file, rows) && rows.front().done && listCount() == 1,
+          "undo archived deletion keeps completion state");
+    rowClick(0, 0);
     click(109);
     Check(Load(file, rows) && !rows.front().done && listCount() == 1, "restore returns to pending list");
     auto extract = [&](const wchar_t* input) {
@@ -244,6 +314,20 @@ void TestDeadlines(HWND owner)
     Check(Load(file, rows) && rows.size() == 3 && listCount() == 3 && !visible(111) &&
           rows[1].title == L"开会" && rows[2].title == L"交稿",
           "one confirmation extracts, deduplicates and saves multiple tasks");
+    const auto firstIndex = SendDlgItemMessageW(panel, 100, LB_GETITEMDATA, 0, 0);
+    rowClick(0, -1);
+    Check(Load(file, rows) && rows[firstIndex].done && listCount() == 2,
+          "row action targets the time-sorted item");
+    rowClick(1, 1);
+    click(129);
+    Show();
+    panel = TestWindow(L"DynamicIslandDeadlines");
+    Check(visible(99) && listCount() == 1, "undo survives closing and reopening the panel");
+    click(99);
+    click(99);
+    Check(Load(file, rows) && rows.size() == 3 && !rows[firstIndex].done &&
+          rows[1].title == L"开会" && rows[2].title == L"交稿" && listCount() == 3,
+          "undo restores multiple operations in order");
     extract(L"还要交作业");
     Check(visible(111) && GetWindowTextLengthW(GetDlgItem(panel, 111)) > 0 &&
           Load(file, rows) && rows.size() == 3, "missing dates preserve input and do not write");
@@ -254,6 +338,21 @@ void TestDeadlines(HWND owner)
     Show();
     panel = TestWindow(L"DynamicIslandDeadlines");
     Check(visible(100) && listCount() == 3 && !visible(103), "reopening defaults to all pending tasks");
+    extract(L"大后天交报告，明早八点看邮件，后天下午三点讨论");
+    Check(listCount() == 6, "longer list scrolls");
+    SendDlgItemMessageW(panel, 100, LB_SETTOPINDEX, 2, 0);
+    const auto scrolled = SendDlgItemMessageW(panel, 100, LB_GETITEMDATA, 3, 0);
+    Check(Load(file, rows) && scrolled >= 0 && scrolled < static_cast<LRESULT>(rows.size()),
+          "scrolled row has a task");
+    const auto deletedTitle = rows[scrolled].title;
+    rowClick(3, 1);
+    Check(Load(file, rows) && rows.size() == 5 && listCount() == 5, "delete after scrolling");
+    for (const auto& item : rows)
+        if (item.title == deletedTitle) Check(false, "wrong task after scrolling");
+    click(99);
+    Check(Load(file, rows) && rows.size() == 6 && listCount() == 6 &&
+          SendDlgItemMessageW(panel, 100, LB_GETITEMDATA, 3, 0) == scrolled,
+          "undo restores sorted order after scrolling");
     Shutdown();
     std::printf("DDL private KiB baseline=%zu idle=%zu panel=%zu closed=%zu\n",
                 baseline, idle, shown, PrivateBytes());

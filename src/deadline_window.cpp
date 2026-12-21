@@ -3,6 +3,11 @@
 #include "app_state.h"
 #include "layout.h"
 #include "color_util.h"
+#include "panel_ui.h"
+#include "theme.h"
+
+#include <windowsx.h>
+#include <deque>
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -23,7 +28,7 @@ constexpr wchar_t alertClass[] = L"DynamicIslandDeadlineAlert";
 constexpr int width = 448, height = 492;
 enum Control
 {
-    List = 100, NewTask, Batch, Title, Due, Tomorrow, Notice, Full, SaveTask,
+    Undo = 99, List, NewTask, Batch, Title, Due, Tomorrow, Notice, Full, SaveTask,
     Complete, Remove, Source, Image, Back, Archive, Import,
     Acknowledge, Finish, Hour, Minute, DayBefore, HalfDayBefore, TwoHoursBefore, HourBefore,
     Days, Hours, Minutes, AddOffset, ApplyOffsets, Close, Choice
@@ -31,6 +36,25 @@ enum Control
 
 HWND owner = nullptr, panel = nullptr, alert = nullptr, hovered = nullptr;
 std::vector<Task> tasks;
+// Tasks are only appended or removed here. Undo in reverse order restores
+// earlier indices before they are used. Never store the sorted list row.
+struct Change
+{
+    int index;
+    bool deleted;
+    Task before;
+};
+std::deque<Change> history;
+enum class Area { None, Check, Body, Delete };
+struct RowHit
+{
+    int index = -1;
+    Area area = Area::None;
+};
+RowHit hotRow, pressedRow;
+constexpr int rowHeight = 76;
+constexpr int actionWidth = 46;
+ULONGLONG clearStatusAt = 0;
 std::wstring path;
 bool readable = true;
 int editing = -1, active = -1;
@@ -81,82 +105,11 @@ std::wstring Text(int id)
     return s.substr(first, s.find_last_not_of(L" \r\n\t　") - first + 1);
 }
 
-namespace ink
-{
-constexpr COLORREF bg = RGB(19,20,23), surface = RGB(33,35,40), hover = RGB(45,48,54);
-constexpr COLORREF text = RGB(245,246,249), muted = RGB(161,166,178);
-constexpr COLORREF mint = RGB(155,234,205), onMint = RGB(14,46,38), active = RGB(36,65,56);
-constexpr COLORREF lilac = RGB(204,190,255), purple = RGB(49,43,67);
-constexpr COLORREF peach = RGB(255,183,143), red = RGB(255,153,150);
-}
-
-void Fill(HDC dc, RECT r, COLORREF color, int radius = 0)
-{
-    if (!radius)
-    {
-        SetDCBrushColor(dc, color);
-        FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        return;
-    }
-    using namespace Gdiplus;
-    Graphics g(dc);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    SolidBrush brush(GdiColor(color));
-    const int d = std::min<int>(radius * 2, std::min(r.right - r.left, r.bottom - r.top) - 1);
-    if (d <= 0) return;
-    GraphicsPath pathShape;
-    pathShape.AddArc(INT(r.left), INT(r.top), d, d, 180.f, 90.f);
-    pathShape.AddArc(INT(r.right - d - 1), INT(r.top), d, d, 270.f, 90.f);
-    pathShape.AddArc(INT(r.right - d - 1), INT(r.bottom - d - 1), d, d, 0.f, 90.f);
-    pathShape.AddArc(INT(r.left), INT(r.bottom - d - 1), d, d, 90.f, 90.f);
-    pathShape.CloseFigure();
-    g.FillPath(&brush, &pathShape);
-}
-
-enum class Icon { Calendar, Clock, Bell, Screen, Sparkle, Picture, Plus, Back, Close, Check, Down, Next };
-
-void Glyph(HDC dc, RECT r, Icon icon, COLORREF color)
-{
-    using namespace Gdiplus;
-    Graphics g(dc);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.TranslateTransform(float(r.left), float(r.top));
-    g.ScaleTransform((r.right - r.left) / 24.f, (r.bottom - r.top) / 24.f);
-    Pen pen(GdiColor(color), 1.85f);
-    pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-    pen.SetLineJoin(LineJoinRound);
-    auto draw = [&](std::initializer_list<PointF> points) {
-        g.DrawLines(&pen, points.begin(), static_cast<int>(points.size()));
-    };
-    switch (icon)
-    {
-    case Icon::Calendar:
-        draw({{4,5},{20,5},{21,6},{21,20},{20,21},{4,21},{3,20},{3,6},{4,5}});
-        draw({{7,3},{7,7}}); draw({{17,3},{17,7}}); draw({{3,10},{21,10}});
-        draw({{9,15},{11,17},{15,13}}); break;
-    case Icon::Clock:
-        g.DrawEllipse(&pen, 3, 3, 18, 18); draw({{12,7},{12,12},{16,14}}); break;
-    case Icon::Bell:
-        g.DrawArc(&pen, 6, 3, 12, 12, 180.f, 180.f);
-        draw({{6,9},{6,13},{4,17},{20,17},{18,13},{18,9}});
-        g.DrawArc(&pen, 10, 17, 4, 4, 20.f, 140.f); break;
-    case Icon::Screen:
-        draw({{3,10},{3,5},{8,5}}); draw({{16,5},{21,5},{21,10}});
-        draw({{3,14},{3,19},{8,19}}); draw({{16,19},{21,19},{21,14}}); break;
-    case Icon::Sparkle:
-        draw({{10,4},{12.4f,10},{18,12.5f},{12.4f,15},{10,21},{7.6f,15},{2,12.5f},{7.6f,10},{10,4}});
-        draw({{19,2},{19,8}}); draw({{16,5},{22,5}}); break;
-    case Icon::Picture:
-        g.DrawRectangle(&pen,3,4,18,16); g.DrawEllipse(&pen,7,8,3,3);
-        draw({{4,19},{10,14},{13,16},{17,11},{21,15}}); break;
-    case Icon::Plus: draw({{4,12},{20,12}}); draw({{12,4},{12,20}}); break;
-    case Icon::Back: draw({{15,5},{8,12},{15,19}}); break;
-    case Icon::Close: draw({{5,5},{19,19}}); draw({{5,19},{19,5}}); break;
-    case Icon::Check: draw({{4,12},{10,18},{20,6}}); break;
-    case Icon::Down: draw({{6,9},{12,15},{18,9}}); break;
-    case Icon::Next: draw({{9,5},{16,12},{9,19}}); break;
-    }
-}
+using panelui::Fill;
+using panelui::Label;
+using panelui::Icon;
+using panelui::Glyph;
+using panelui::Colors;
 
 HFONT MakeFont(int pixels, bool bold)
 {
@@ -165,31 +118,18 @@ HFONT MakeFont(int pixels, bool bold)
         DEFAULT_PITCH, L"Microsoft YaHei UI");
 }
 
-void Label(HDC dc, RECT r, const std::wstring& text, int pixels, COLORREF color,
-           bool bold = false, UINT align = DT_LEFT)
+bool CanShowUndo()
 {
-    if (text.empty()) return;
-    using namespace Gdiplus;
-    Graphics graphics(dc);
-    graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-    Font face(L"Microsoft YaHei UI", static_cast<REAL>(pixels),
-              bold ? FontStyleBold : FontStyleRegular, UnitPixel);
-    StringFormat format;
-    format.SetFormatFlags(StringFormatFlagsNoWrap);
-    format.SetTrimming(StringTrimmingEllipsisCharacter);
-    format.SetLineAlignment(StringAlignmentCenter);
-    format.SetAlignment(align == DT_CENTER ? StringAlignmentCenter :
-                        align == DT_RIGHT ? StringAlignmentFar : StringAlignmentNear);
-    SolidBrush brush(GdiColor(color));
-    graphics.DrawString(text.c_str(), -1, &face,
-        RectF(float(r.left), float(r.top), float(r.right - r.left), float(r.bottom - r.top)),
-        &format, &brush);
+    return page == Page::Home && !history.empty() && status.empty() && readable;
 }
 
 void Status(const std::wstring& s = {}, bool error = false)
 {
     status = s;
     warning = error;
+    clearStatusAt = page == Page::Home && !s.empty() ? GetTickCount64() + 3500 : 0;
+    if (!panel) return;
+    ShowWindow(Item(Undo), CanShowUndo() ? SW_SHOWNA : SW_HIDE);
     InvalidateRect(panel, nullptr, FALSE);
 }
 
@@ -197,6 +137,8 @@ void RefreshList()
 {
     if (!panel || page != Page::Home) return;
     HWND list = Item(List);
+    const auto top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+    hotRow = pressedRow = {};
     SendMessageW(list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     std::vector<int> order;
@@ -206,6 +148,8 @@ void RefreshList()
         return tasks[a].due < tasks[b].due;
     });
     for (int i : order) SendMessageW(list, LB_ADDSTRING, 0, i);
+    if (!order.empty() && top > 0)
+        SendMessageW(list, LB_SETTOPINDEX, std::min<size_t>(top, order.size() - 1), 0);
     SendMessageW(list, WM_SETREDRAW, TRUE, 0);
     ShowWindow(list, order.empty() ? SW_HIDE : SW_SHOWNA);
     InvalidateRect(list, nullptr, TRUE);
@@ -214,91 +158,136 @@ void RefreshList()
 
 void PaintPanel(HDC dc)
 {
-    using namespace ink;
-    Fill(dc, Box(0, 0, width, height), bg);
+    const auto c = Colors();
+    Fill(dc, Box(0, 0, width, height), c.bg);
     const bool home = page == Page::Home;
     const auto title = home ? (archive ? L"已完成" : L"我的待办") :
         page == Page::Smart ? L"智能整理" : page == Page::Offsets ?
         (picking == Notice ? L"普通提醒" : L"全屏提醒") :
         editing < 0 ? L"新建待办" : L"编辑待办";
-    Label(dc, Box(68, 18, 220, 38), title, Px(20), text, true);
+    Label(dc, Box(68, 18, 220, 38), title, Px(20), c.text, true);
     if (home)
     {
-        Fill(dc, Box(24, 20, 34, 34), ink::active, Px(12));
-        Glyph(dc, Box(31, 27, 20, 20), Icon::Calendar, mint);
+        Fill(dc, Box(24, 20, 34, 34), c.active, Px(12));
+        Glyph(dc, Box(31, 27, 20, 20), Icon::Calendar, c.mint);
         const auto count = SendMessageW(Item(List), LB_GETCOUNT, 0, 0);
         if (count)
         {
             RECT badge = Box(archive ? 140 : 161, 25, 43, 24);
-            Fill(dc, badge, surface, Px(12));
-            Label(dc, badge, std::to_wstring(count), Px(12), muted, true, DT_CENTER);
+            Fill(dc, badge, c.surface, Px(12));
+            Label(dc, badge, std::to_wstring(count), Px(12), c.muted, true, DT_CENTER);
         }
         else
         {
-            Fill(dc, Box(188, 152, 72, 72), ink::active, Px(26));
-            Glyph(dc, Box(206, 170, 36, 36), Icon::Calendar, mint);
-            Glyph(dc, Box(259, 142, 19, 19), Icon::Sparkle, lilac);
+            Fill(dc, Box(188, 152, 72, 72), c.active, Px(26));
+            Glyph(dc, Box(206, 170, 36, 36), Icon::Calendar, c.mint);
+            Glyph(dc, Box(259, 142, 19, 19), Icon::Sparkle, c.lilac);
             Label(dc, Box(24, 242, 400, 30), archive ? L"暂无已完成事项" : L"暂无待办",
-                  Px(18), text, true, DT_CENTER);
+                  Px(18), c.text, true, DT_CENTER);
             if (!archive)
                 Label(dc, Box(24, 277, 400, 24), L"新建一项，或从文字和图片中整理",
-                      Px(13), muted, false, DT_CENTER);
+                      Px(13), c.muted, false, DT_CENTER);
         }
     }
     else if (page == Page::Edit)
     {
-        Label(dc, Box(24, 74, 100, 23), L"事项", Px(13), muted);
-        Fill(dc, Box(24, 103, 400, 44), surface, Px(12));
-        Label(dc, Box(24, 161, 112, 26), L"截止时间", Px(13), muted);
-        Label(dc, Box(24, 251, 100, 24), L"提前提醒", Px(13), muted);
-        Glyph(dc, Box(25, 294, 18, 18), Icon::Bell, mint);
-        Glyph(dc, Box(25, 347, 18, 18), Icon::Screen, lilac);
-        Label(dc, Box(50, 284, 52, 38), L"普通", Px(14), text);
-        Label(dc, Box(50, 337, 52, 38), L"全屏", Px(14), text);
+        Label(dc, Box(24, 74, 100, 23), L"事项", Px(13), c.muted);
+        Fill(dc, Box(24, 103, 400, 44), c.surface, Px(12));
+        Label(dc, Box(24, 161, 112, 26), L"截止时间", Px(13), c.muted);
+        Label(dc, Box(24, 251, 100, 24), L"提前提醒", Px(13), c.muted);
+        Glyph(dc, Box(25, 294, 18, 18), Icon::Bell, c.mint);
+        Glyph(dc, Box(25, 347, 18, 18), Icon::Screen, c.lilac);
+        Label(dc, Box(50, 284, 52, 38), L"普通", Px(14), c.text);
+        Label(dc, Box(50, 337, 52, 38), L"全屏", Px(14), c.text);
     }
     else if (page == Page::Offsets)
     {
-        Label(dc, Box(24, 72, 265, 24), L"提前时间", Px(13), muted);
+        Label(dc, Box(24, 72, 265, 24), L"提前时间", Px(13), c.muted);
         Label(dc, Box(300, 72, 124, 24), L"已选 " + std::to_wstring(selection.size()) + L" 项",
-              Px(13), mint, false, DT_RIGHT);
-        Label(dc, Box(24, 313, 320, 24), L"自定义", Px(13), muted);
+              Px(13), c.mint, false, DT_RIGHT);
+        Label(dc, Box(24, 313, 320, 24), L"自定义", Px(13), c.muted);
     }
     else
     {
-        Glyph(dc, Box(25, 79, 18, 18), Icon::Sparkle, lilac);
-        Label(dc, Box(49, 75, 371, 27), L"粘贴文字或截图，自动拆分多条待办", Px(13), muted);
-        Fill(dc, Box(24, 116, 400, 241), surface, Px(16));
+        Glyph(dc, Box(25, 79, 18, 18), Icon::Sparkle, c.lilac);
+        Label(dc, Box(49, 75, 371, 27), L"粘贴文字或截图，自动拆分多条待办", Px(13), c.muted);
+        Fill(dc, Box(24, 116, 400, 241), c.surface, Px(16));
         Label(dc, Box(24, 363, 400, 24), g_settings.ddlApiBase.empty() ?
               L"本机识别  ·  仅有日期时默认 23:59" :
-              L"确认后发送至已配置的模型  ·  " + g_settings.ddlModel, Px(12), muted);
+              L"确认后发送至已配置的模型  ·  " + g_settings.ddlModel, Px(12), c.muted);
     }
-    Label(dc, Box(22, 389, 404, 28), readable ? status : L"数据读取失败，已禁止覆盖原文件",
-          Px(12), warning || !readable ? red : mint, false, DT_CENTER);
+    if (CanShowUndo())
+    {
+        const auto& change = history.back();
+        const auto& previous = change.before;
+        const auto caption = change.deleted ? L"已删除" : previous.done ? L"已恢复" : L"已完成";
+        const auto tone = change.deleted ? c.red : c.mint;
+        Fill(dc, Box(24, 379, 400, 37), c.surface, Px(14));
+        Glyph(dc, Box(37, 389, 17, 17), change.deleted ? Icon::Trash :
+              previous.done ? Icon::Undo : Icon::Check, tone);
+        Label(dc, Box(61, 380, 276, 35), caption + std::wstring(L" · ") + previous.title,
+              Px(13), c.text);
+    }
+    else if (!status.empty() || !readable)
+    {
+        const auto tone = warning || !readable ? c.red : c.mint;
+        Fill(dc, Box(24, 387, 400, 32), BlendColor(c.bg, tone, 20), Px(13));
+        Label(dc, Box(32, 387, 384, 32), readable ? status : L"数据读取失败，已禁止覆盖原文件",
+              Px(12), tone, false, DT_CENTER);
+    }
 }
 
 void DrawControl(const DRAWITEMSTRUCT& d)
 {
-    using namespace ink;
+    const auto c = Colors();
     const auto dc = d.hDC;
     RECT r = d.rcItem;
     const auto id = d.CtlID;
     if (id == List)
     {
-        Fill(dc, r, bg);
+        Fill(dc, r, c.bg);
         if (d.itemID == UINT(-1) || d.itemData >= tasks.size()) return;
         const auto& task = tasks[d.itemData];
         const auto remaining = task.due - Now();
-        const auto tone = task.done ? muted : remaining <= 7200 ? peach : mint;
+        const auto tone = task.done ? c.muted : remaining <= 7200 ? c.peach : c.mint;
+        const auto area = hotRow.index == static_cast<int>(d.itemData) ? hotRow.area : Area::None;
         InflateRect(&r, 0, -Px(4));
-        Fill(dc, r, (d.itemState & ODS_SELECTED) ? hover : surface, Px(16));
-        const int x = r.left + Px(13), y = (r.top + r.bottom) / 2;
-        Fill(dc, {x,y-Px(17),x+Px(34),y+Px(17)}, BlendColor(surface, tone, 32), Px(17));
-        Glyph(dc, {x+Px(8),y-Px(9),x+Px(26),y+Px(9)}, task.done ? Icon::Check : Icon::Clock, tone);
-        const LONG left = x + Px(44), right = r.right - Px(128);
-        Label(dc, {left, y-Px(22), right, y+Px(2)}, task.title, Px(15), text, true);
-        Label(dc, {left, y+Px(2), right, y+Px(22)}, LocalTime(task.due), Px(12), muted);
-        Label(dc, {right, r.top, r.right-Px(14), r.bottom},
-              task.done ? L"已完成" : Remaining(remaining), Px(12), tone, false, DT_RIGHT);
+        Fill(dc, r, (d.itemState & ODS_SELECTED) || area == Area::Body ? c.hover : c.surface, Px(16));
+        const int cy = (r.top + r.bottom) / 2;
+        const int check = r.left + Px(actionWidth / 2), trash = r.right - Px(actionWidth / 2);
+        auto square = [&](int x, int half) -> RECT {
+            return {x-Px(half),cy-Px(half),x+Px(half),cy+Px(half)};
+        };
+        if (task.done)
+        {
+            Fill(dc, square(check, 11), c.mint, Px(11));
+            Glyph(dc, square(check, 8), Icon::Check, c.onMint);
+        }
+        else
+        {
+            if (area == Area::Check) Fill(dc, square(check, 11), c.active, Px(11));
+            Glyph(dc, square(check, 12), Icon::Circle, area == Area::Check ? c.mint : c.muted);
+            if (area == Area::Check) Glyph(dc, square(check, 7), Icon::Check, c.mint);
+        }
+        if (area == Area::Delete)
+            Fill(dc, square(trash, 16), BlendColor(c.surface, c.red, 35), Px(11));
+        Glyph(dc, square(trash, 10), Icon::Trash, area == Area::Delete ? c.red : c.muted);
+        const LONG left = r.left + Px(actionWidth), right = r.right - Px(actionWidth);
+        Label(dc, {left,cy-Px(23),right,cy+Px(2)}, task.title, Px(15),
+              task.done ? c.muted : c.text, true);
+        Label(dc, {left,cy+Px(3),left+Px(125),cy+Px(23)}, LocalTime(task.due), Px(12), c.muted);
+        Label(dc, {left+Px(129),cy+Px(3),right,cy+Px(23)},
+              task.done ? L"已完成" : Remaining(remaining), Px(12), tone);
+        return;
+    }
+    if (id == Undo)
+    {
+        Fill(dc, r, c.surface);
+        if (d.hwndItem == hovered || (d.itemState & (ODS_FOCUS | ODS_SELECTED)))
+            Fill(dc, r, c.active, Px(11));
+        Glyph(dc, Box(5, 6, 16, 16), Icon::Undo, c.mint);
+        r.left += Px(22);
+        Label(dc, r, L"撤回", Px(13), c.mint, true, DT_CENTER);
         return;
     }
     const bool full = GetParent(d.hwndItem) == alert;
@@ -311,13 +300,13 @@ void DrawControl(const DRAWITEMSTRUCT& d)
     const bool quiet = id == Archive || id == Tomorrow || id == Remove;
     const bool focus = (d.itemState & ODS_FOCUS) && !(d.itemState & ODS_NOFOCUSRECT);
     const bool over = d.hwndItem == hovered;
-    Fill(dc, r, bg);
-    auto fill = primary ? mint : checked ? ink::active : id == Batch ? purple : quiet ? bg : surface;
-    auto color = primary ? onMint : checked || id == Tomorrow ? mint : id == Batch ? lilac :
-                 id == Remove ? red : quiet || id == Close ? muted : text;
-    if (over || focus) fill = BlendColor(fill, text, 18);
-    if (d.itemState & ODS_SELECTED) fill = BlendColor(fill, text, 30);
-    if (d.itemState & ODS_DISABLED) fill = BlendColor(fill, bg, 135);
+    Fill(dc, r, c.bg);
+    auto fill = primary ? c.mint : checked ? c.active : id == Batch ? c.purple : quiet ? c.bg : c.surface;
+    auto color = primary ? c.onMint : checked || id == Tomorrow ? c.mint : id == Batch ? c.lilac :
+                 id == Remove ? c.red : quiet || id == Close ? c.muted : c.text;
+    if (over || focus) fill = BlendColor(fill, c.text, 18);
+    if (d.itemState & ODS_SELECTED) fill = BlendColor(fill, c.text, 30);
+    if (d.itemState & ODS_DISABLED) fill = BlendColor(fill, c.bg, 135);
     Fill(dc, r, fill, static_cast<int>((primary || id == Batch || id == Finish ? 22 : 13) * factor));
     wchar_t caption[96]{};
     GetWindowTextW(d.hwndItem, caption, 96);
@@ -341,7 +330,7 @@ void DrawControl(const DRAWITEMSTRUCT& d)
     }
     if (id == Full || id == Notice)
     {
-        Glyph(dc, {r.right-Px(22),cy-Px(7),r.right-Px(8),cy+Px(7)}, Icon::Next, muted);
+        Glyph(dc, {r.right-Px(22),cy-Px(7),r.right-Px(8),cy+Px(7)}, Icon::Next, c.muted);
         r.right -= Px(13);
     }
     const int size = full ? 16 : id >= Choice && wcslen(caption) > 7 ? 10 :
@@ -358,7 +347,7 @@ void Navigate(Page target)
         bool visible = false;
         switch (page)
         {
-        case Page::Home: visible = id <= Batch || id == Archive; break;
+        case Page::Home: visible = id == List || id == NewTask || id == Batch || id == Archive; break;
         case Page::Edit:
             visible = id == Back || (id >= Title && id <= SaveTask) ||
                 (editing >= 0 && (id == Complete || id == Remove)) ||
@@ -375,6 +364,7 @@ void Navigate(Page target)
 void Home(bool completed = false, const std::wstring& message = {})
 {
     editing = -1;
+    if (archive != completed) SendMessageW(Item(List), LB_SETTOPINDEX, 0, 0);
     archive = completed;
     Set(Archive, archive ? L"返回待办" : L"已完成");
     Navigate(Page::Home);
@@ -460,6 +450,134 @@ bool Commit(std::vector<Task> updated)
     tasks.swap(updated);
     nextEvent = 0;
     return true;
+}
+
+void Remember(Change change)
+{
+    if (history.size() >= 20) history.pop_front();
+    history.push_back(std::move(change));
+}
+
+void ChangeTask(int index, bool remove)
+{
+    if (alert || index < 0 || index >= static_cast<int>(tasks.size())) return;
+    Change change{index, remove, tasks[index]};
+    if (remove)
+    {
+        const auto& task = change.before;
+        if (!panelui::Prompt(panel, L"删除这条待办？",
+            task.title + L"\n" + LocalTime(task.due) + L"\n\n关联提醒也会删除。可在列表中撤回。",
+            L"删除", Icon::Trash, true)) return;
+        // The modal dialog pumps messages, including the reminder timer.
+        if (!panel || alert || index >= static_cast<int>(tasks.size()) ||
+            tasks[index].done != task.done) return;
+        change.before = tasks[index];
+    }
+    auto updated = tasks;
+    if (remove) updated.erase(updated.begin() + index);
+    else updated[index].done = !updated[index].done;
+    if (!Commit(std::move(updated))) return;
+    Remember(std::move(change));
+    Home(remove && archive);
+}
+
+void UndoChange()
+{
+    if (alert || page != Page::Home || history.empty()) return;
+    const auto& change = history.back();
+    const bool completed = change.before.done;
+    const int index = change.index;
+    auto updated = tasks;
+    if (change.deleted)
+        updated.insert(updated.begin() + index, change.before);
+    else
+        updated[index].done = completed; // keep later edits and delivered reminders
+    if (!Commit(std::move(updated))) return;
+    history.pop_back();
+    Home(completed, history.empty() ? L"已撤回" : L"");
+    HWND list = Item(List);
+    const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);
+    for (int row = 0; row < count; ++row)
+    {
+        if (SendMessageW(list, LB_GETITEMDATA, row, 0) != index) continue;
+        RECT rect{};
+        SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&rect));
+        if (rect.top < 0 || rect.bottom > Px(4 * rowHeight))
+            SendMessageW(list, LB_SETTOPINDEX, row, 0);
+        break;
+    }
+}
+
+RowHit HitRow(HWND list, LPARAM point)
+{
+    const auto hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, point);
+    if (HIWORD(hit)) return {};
+    const int row = LOWORD(hit);
+    RECT r{};
+    if (SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&r)) == LB_ERR)
+        return {};
+    InflateRect(&r, 0, -Px(4));
+    POINT pt{GET_X_LPARAM(point), GET_Y_LPARAM(point)};
+    if (!PtInRect(&r, pt)) return {};
+    const int index = static_cast<int>(SendMessageW(list, LB_GETITEMDATA, row, 0));
+    if (index < 0 || index >= static_cast<int>(tasks.size())) return {};
+    return {index, pt.x < r.left + Px(actionWidth) ? Area::Check :
+                   pt.x >= r.right - Px(actionWidth) ? Area::Delete : Area::Body};
+}
+
+LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
+{
+    switch (msg)
+    {
+    case WM_MOUSEMOVE:
+    {
+        const auto hit = HitRow(hwnd, lp);
+        if (hit.index != hotRow.index || hit.area != hotRow.area)
+        {
+            hotRow = hit;
+            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tracking);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (hit.index >= 0) SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+    case WM_MOUSEWHEEL:
+    case WM_VSCROLL:
+        hotRow = {};
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case WM_LBUTTONDOWN:
+        pressedRow = HitRow(hwnd, lp);
+        if (pressedRow.index >= 0) SetCapture(hwnd);
+        return 0;
+    case WM_LBUTTONDBLCLK: return 0;
+    case WM_CAPTURECHANGED: pressedRow = {}; break;
+    case WM_LBUTTONUP:
+    {
+        const auto press = pressedRow;
+        const auto hit = HitRow(hwnd, lp);
+        pressedRow = {};
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (alert || press.index < 0 || press.index != hit.index || press.area != hit.area) return 0;
+        if (hit.area == Area::Body) Editor(hit.index);
+        else ChangeTask(hit.index, hit.area == Area::Delete);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == VK_DELETE || wp == VK_SPACE || wp == VK_RETURN)
+        {
+            const auto row = SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+            if (row == LB_ERR || alert) return 0;
+            const int index = static_cast<int>(SendMessageW(hwnd, LB_GETITEMDATA, row, 0));
+            if (wp == VK_RETURN) Editor(index);
+            else ChangeTask(index, wp == VK_DELETE);
+            return 0;
+        }
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
 void SaveEditor()
@@ -578,6 +696,7 @@ HWND Child(int id, const wchar_t* name, int x, int y, int w, int h, int limit = 
 
 LRESULT CALLBACK PickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
 {
+    const auto c = Colors();
     const int id = GetDlgCtrlID(hwnd);
     if (msg == WM_LBUTTONDOWN && id == Due)
     {
@@ -591,18 +710,18 @@ LRESULT CALLBACK PickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
         HDC dc = msg == WM_PAINT ? BeginPaint(hwnd, &ps) : reinterpret_cast<HDC>(wp);
         RECT box{};
         GetClientRect(hwnd, &box);
-        Fill(dc, box, ink::bg);
-        Fill(dc, box, GetFocus() == hwnd ? ink::hover : ink::surface, Px(12));
+        Fill(dc, box, c.bg);
+        Fill(dc, box, GetFocus() == hwnd ? c.hover : c.surface, Px(12));
         const int cy = box.bottom / 2;
-        Glyph(dc, {box.right-Px(22),cy-Px(7),box.right-Px(8),cy+Px(7)}, Icon::Down, ink::muted);
+        Glyph(dc, {box.right-Px(22),cy-Px(7),box.right-Px(8),cy+Px(7)}, Icon::Down, c.muted);
         if (id == Due)
         {
-            Glyph(dc, {Px(12),cy-Px(9),Px(30),cy+Px(9)}, Icon::Calendar, ink::mint);
+            Glyph(dc, {Px(12),cy-Px(9),Px(30),cy+Px(9)}, Icon::Calendar, c.mint);
             box.left += Px(28);
         }
         box.left += Px(6);
         box.right -= Px(22);
-        Label(dc, box, Text(id), Px(14), ink::text, false, DT_CENTER);
+        Label(dc, box, Text(id), Px(14), c.text, false, DT_CENTER);
         if (msg == WM_PAINT) EndPaint(hwnd, &ps);
         return 0;
     }
@@ -744,12 +863,6 @@ void Action(int id, int code)
         InvalidateRect(Item(id), nullptr, FALSE);
         return;
     }
-    if (id == List && code == LBN_SELCHANGE)
-    {
-        const auto row = SendMessageW(Item(List), LB_GETCURSEL, 0, 0);
-        if (row != LB_ERR) Editor(static_cast<int>(SendMessageW(Item(List), LB_GETITEMDATA, row, 0)));
-        return;
-    }
     if (code != BN_CLICKED) return;
     if (id >= Choice && id - Choice < static_cast<int>(choices.size()))
     {
@@ -787,21 +900,8 @@ void Action(int id, int code)
     case ApplyOffsets: FinishPicking(true); break;
     case SaveTask: SaveEditor(); break;
     case Complete:
-    case Remove:
-        if (editing >= 0)
-        {
-            const auto index = editing;
-            if (id == Remove && MessageBoxW(panel, L"确定删除这条截止事项和全部提醒？",
-                L"删除事项", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) break;
-            if (alert || editing != index) break;
-            auto updated = tasks;
-            if (id == Remove) updated.erase(updated.begin() + index);
-            else updated[index].done = !updated[index].done;
-            if (Commit(std::move(updated)))
-                Home(id == Remove && archive, id == Remove ? L"已删除" :
-                     tasks[index].done ? L"已完成" : L"已恢复到待办");
-        }
-        break;
+    case Remove: ChangeTask(editing, id == Remove); break;
+    case Undo: UndoChange(); break;
     case Image: Attach(false); break;
     case Import: StartExtract(); break;
     }
@@ -866,8 +966,10 @@ HWND Child(int id, const wchar_t* name, int x, int y, int w, int h, int limit)
 void CreateControls()
 {
     font = MakeFont(Px(14), false);
-    Child(List, L"", 24, 69, 400, 320);
-    SendMessageW(Item(List), LB_SETITEMHEIGHT, 0, Px(80));
+    HWND list = Child(List, L"", 24, 69, 400, 4 * rowHeight);
+    SendMessageW(list, LB_SETITEMHEIGHT, 0, Px(rowHeight));
+    SetWindowSubclass(list, ListProc, 1, 0);
+    Child(Undo, L"撤回", 346, 383, 64, 28);
     Child(NewTask, L"新建", 230, 424, 194, 44);
     Child(Batch, L"智能整理", 24, 424, 194, 44);
     Child(Archive, L"已完成", 294, 20, 86, 34);
@@ -937,23 +1039,25 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (LOWORD(wp) != WA_INACTIVE) InvalidateRect(hwnd, nullptr, FALSE);
         break;
     case WM_MEASUREITEM:
-        reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = Px(80);
+        reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = Px(rowHeight);
         return TRUE;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLORSTATIC:
     {
+        const auto c = Colors();
         auto dc = reinterpret_cast<HDC>(wp);
         const bool list = reinterpret_cast<HWND>(lp) == Item(List);
-        SetTextColor(dc, ink::text);
-        SetBkColor(dc, list ? ink::bg : ink::surface);
-        SetDCBrushColor(dc, list ? ink::bg : ink::surface);
+        SetTextColor(dc, c.text);
+        SetBkColor(dc, list ? c.bg : c.surface);
+        SetDCBrushColor(dc, list ? c.bg : c.surface);
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     case WM_COMMAND: Action(LOWORD(wp), HIWORD(wp)); return 0;
     case WM_TIMER:
     {
         PollJob();
+        if (clearStatusAt && GetTickCount64() >= clearStatusAt) Status();
         static Time minute = 0;
         if (Now() / 60 != minute)
         {
@@ -983,11 +1087,12 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 void PaintAlert(HDC dc, HWND hwnd)
 {
+    const auto c = Colors();
     if (active < 0) return;
     RECT screen{};
     GetClientRect(hwnd, &screen);
     // Draw directly to the display DC. No screen-sized DIB or wallpaper cache.
-    Fill(dc, screen, ink::bg);
+    Fill(dc, screen, c.bg);
     const auto& t = tasks[active];
     const int cy = screen.bottom / 2;
     const auto line = [&](const std::wstring& text, int y, int size, COLORREF color, bool bold) {
@@ -997,12 +1102,12 @@ void PaintAlert(HDC dc, HWND hwnd)
     };
     const int cx = screen.right / 2;
     auto px = [](int n) { return static_cast<int>(n * alertScale); };
-    Fill(dc, {cx-px(33),cy-px(215),cx+px(33),cy-px(149)}, ink::active, px(24));
-    Glyph(dc, {cx-px(16),cy-px(198),cx+px(16),cy-px(166)}, Icon::Clock, ink::mint);
-    line(t.title, -90, 36, ink::text, true);
-    line(Remaining(t.due - Now()), -12, 42, ink::mint, true);
-    line(L"截止于  " + LocalTime(t.due), 54, 17, ink::muted, false);
-    line(L"按 Esc 关闭本次提醒", 220, 13, ink::muted, false);
+    Fill(dc, {cx-px(33),cy-px(215),cx+px(33),cy-px(149)}, c.active, px(24));
+    Glyph(dc, {cx-px(16),cy-px(198),cx+px(16),cy-px(166)}, Icon::Clock, c.mint);
+    line(t.title, -90, 36, c.text, true);
+    line(Remaining(t.due - Now()), -12, 42, c.mint, true);
+    line(L"截止于  " + LocalTime(t.due), 54, 17, c.muted, false);
+    line(L"按 Esc 关闭本次提醒", 220, 13, c.muted, false);
 }
 
 void CloseAlert()
@@ -1019,16 +1124,19 @@ void AcknowledgeAlert(bool done)
     auto& t = updated[index];
     t.delivered = std::max(t.delivered, Pending(t, Now()).at);
     t.done = done;
+    const Task previous = tasks[index];
     bool saved = Commit(std::move(updated));
+    if (saved && done) Remember({index, false, previous});
     CloseAlert();
     if (!saved)
     {
         nextEvent = Now() + 60;
-        MessageBoxW(owner, L"提醒状态保存失败，一分钟后重试。", L"DDL 提醒", MB_ICONWARNING);
+        panelui::Prompt(owner, L"无法保存提醒状态", L"灵动岛将在一分钟后重试。", L"知道了", Icon::Bell);
     }
     if (panel)
     {
         RefreshList();
+        if (page == Page::Home && saved && done) Status();
         if (editing == index) Set(Complete, tasks[index].done ? L"恢复待办" : L"标为完成");
     }
 }
@@ -1116,6 +1224,7 @@ void Init(HWND hwnd, const std::wstring& testPath)
         }
     }
     tasks.clear();
+    history.clear();
     readable = Load(path, tasks);
     nextEvent = 0;
 }
@@ -1136,7 +1245,7 @@ void Show()
         if (!CreateWindowExW(WS_EX_TOOLWINDOW, panelClass, L"灵动岛  ·  DDL 提醒",
             style, work.left + (w - pw) / 2, work.top + (h - ph) / 2, pw, ph,
             owner, nullptr, GetModuleHandleW(nullptr), nullptr)) return;
-        const BOOL dark = TRUE;
+        const BOOL dark = GetThemePalette().dark;
         const DWORD corners = 2; // DWMWCP_ROUND on Windows 11
         DwmSetWindowAttribute(panel, 33, &corners, sizeof(corners));
         SetWindowRgn(panel, CreateRoundRectRgn(0, 0, pw + 1, ph + 1, Px(40), Px(40)), TRUE);
@@ -1148,11 +1257,23 @@ void Show()
                   page == Page::Offsets ? Choice : Title));
 }
 
+void RefreshTheme()
+{
+    if (panel)
+    {
+        const BOOL dark = GetThemePalette().dark;
+        DwmSetWindowAttribute(panel, 20, &dark, sizeof(dark));
+        RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+    if (alert) RedrawWindow(alert, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
 void Shutdown()
 {
     CloseAlert();
     if (panel) DestroyWindow(panel);
     tasks.clear();
+    history.clear();
     owner = nullptr;
 }
 
@@ -1170,6 +1291,11 @@ bool FilterMessage(MSG& msg)
     if (!alert && msg.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000))
     {
         const auto id = GetDlgCtrlID(msg.hwnd);
+        if (page == Page::Home && msg.wParam == 'Z')
+        {
+            if (!(msg.lParam & (1L << 30))) UndoChange();
+            return true;
+        }
         if (id == Source && msg.wParam == 'V' && IsClipboardFormatAvailable(CF_BITMAP) &&
             !IsClipboardFormatAvailable(CF_UNICODETEXT))
         {
@@ -1201,7 +1327,7 @@ bool FilterMessage(MSG& msg)
         else if (id == Hour || id == Minute || (id >= Days && id <= Minutes))
             SendMessageW(msg.hwnd, CB_SHOWDROPDOWN, TRUE, 0);
         else if (id == Due) SendMessageW(msg.hwnd, WM_KEYDOWN, VK_F4, 0);
-        else if (id == List) Action(List, LBN_SELCHANGE);
+        else if (id == List) SendMessageW(msg.hwnd, WM_KEYDOWN, VK_RETURN, 0);
         else if (id != Source && msg.hwnd != panel) SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
         else return false;
         return true;

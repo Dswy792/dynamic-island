@@ -39,6 +39,7 @@ bool Save(const std::wstring& path, const std::vector<Task>& tasks);
 
 void Init(HWND owner, const std::wstring& testPath = {});
 void Show();
+void RefreshTheme();
 void Shutdown();
 bool FilterMessage(MSG& msg);
 bool AlertOpen();

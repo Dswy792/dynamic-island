@@ -1,4 +1,5 @@
 #include "actions.h"
+#include "panel_ui.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -35,8 +36,7 @@ void ShowAboutDialog(HWND owner)
     text += L"微信消息通过 Windows 界面读取，QQ 消息通过 Windows 通知；\n";
     text += L"不注入、不读内存、不访问聊天数据库。\n";
     text += L"纯 Win32 + GDI+ 实现，不使用钩子。";
-    MessageBoxW(owner, text.c_str(), L"About Dynamic Island",
-                MB_OK | MB_ICONINFORMATION);
+    panelui::Prompt(owner, L"关于灵动岛", text, L"关闭", panelui::Icon::Info);
 }
 
 bool IsD3DFullscreenAppActive()

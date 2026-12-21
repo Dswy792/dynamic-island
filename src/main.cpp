@@ -15,6 +15,7 @@
 #include "app_state.h"
 #include "chat_watcher.h"
 #include "deadlines.h"
+#include "panel_ui.h"
 #include "island.h"
 #include "layout.h"
 #include "notifications.h"
@@ -1370,6 +1371,8 @@ void HandleCommand(WORD command)
 void RefreshFromSystemTheme()
 {
     RefreshSystemThemeCache();
+    ddl::RefreshTheme();
+    panelui::RefreshPrompts();
     InvalidateIslandContent();
     RenderIslandFrame(true);
     UpdateTrayIcon();
@@ -1824,6 +1827,8 @@ LRESULT CALLBACK IslandWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
 void ApplySettingsAndRefresh()
 {
     ValidateSettings(g_settings);
+    ddl::RefreshTheme();
+    panelui::RefreshPrompts();
 
     if (!g_settings.hideOnFullscreen)
         s_hiddenByFullscreen = false;
