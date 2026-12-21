@@ -21,7 +21,7 @@ UINT GetIslandDpi();
 int ScaleDip(int dip);
 int ScaleDipForDpi(int dip, UINT dpi);
 
-// Work area of the primary monitor, in physical pixels.
+// Work area of the configured monitor (primary for preset positions).
 RECT GetIslandWorkArea();
 
 // Where the capsule rests when it is fully visible and not hovered.

@@ -1123,6 +1123,9 @@ void PaintFrame(const ThemePalette& palette, const std::wstring& clockText,
 {
     const REAL dpiScale = static_cast<REAL>(geometry.dpi) / 96.0f;
     s_graphics->Clear(Color(0, 0, 0, 0));
+    // A monitor above this one could still display an off-screen capsule.
+    if (GetIslandHideProgress() > 0.0f && geometry.window.bottom <= GetIslandWorkArea().top)
+        return;
 
     const RectF capsuleRect(
         static_cast<REAL>(geometry.capsule.left - geometry.window.left),

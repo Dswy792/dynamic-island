@@ -281,6 +281,8 @@ private:
     std::wstring m_text;
     float m_progress = 0.0f;
     bool m_hasContent = false;
+    int m_opacity = 0;
+    bool m_dark = false;
 
     Bitmap* m_bitmap = nullptr;
     Graphics* m_graphics = nullptr;
@@ -480,19 +482,10 @@ void TimerMini::DrawGlyph(Graphics& graphics, const RectF& box)
         const REAL barWidth = box.Width * 0.12f;
         const REAL barHeight = box.Height * 0.42f;
         const REAL gap = box.Width * 0.10f;
-        GraphicsPath* left =
-            new GraphicsPath();
-        left->AddRectangle(
-            RectF(centerX - gap / 2.0f - barWidth,
-                  centerY - barHeight / 2.0f, barWidth, barHeight));
-        graphics.FillPath(&brush, left);
-        delete left;
-        GraphicsPath* right = new GraphicsPath();
-        right->AddRectangle(RectF(centerX + gap / 2.0f,
-                                  centerY - barHeight / 2.0f, barWidth,
-                                  barHeight));
-        graphics.FillPath(&brush, right);
-        delete right;
+        graphics.FillRectangle(&brush, centerX - gap / 2.0f - barWidth,
+                               centerY - barHeight / 2.0f, barWidth, barHeight);
+        graphics.FillRectangle(&brush, centerX + gap / 2.0f,
+                               centerY - barHeight / 2.0f, barWidth, barHeight);
         return;
     }
 
@@ -538,7 +531,7 @@ void TimerMini::Render()
     m_graphics->Clear(Color(0, 0, 0, 0));
     const RectF circle = CircleRectF();
     const REAL diameter = circle.Height;
-    RenderIslandMaterialRect(*m_graphics, circle, diameter * 0.5f, m_dpi,
+    RenderIslandMaterialRect(*m_graphics, circle, diameter * 0.5f / m_scale, m_dpi,
                              g_settings.opacity);
 
     const REAL ringWidth = std::max(1.0f, diameter * 0.045f);
@@ -692,19 +685,7 @@ bool TimerMini::Create(HWND owner, int tab, int diameterPx)
 void TimerMini::Destroy()
 {
     if (m_hwnd != nullptr)
-    {
-        HWND hwnd = m_hwnd;
-        m_hwnd = nullptr;
-        DestroyWindow(hwnd);
-    }
-    ReleaseSurface();
-    ClearFonts();
-    if (m_fontFamily != nullptr)
-    {
-        delete m_fontFamily;
-        m_fontFamily = nullptr;
-    }
-    m_visible = false;
+        DestroyWindow(m_hwnd);
     m_hasContent = false;
 }
 
@@ -743,22 +724,21 @@ void TimerMini::SetVisible(bool visible)
 void TimerMini::Update(bool paused, bool finished, const std::wstring& text,
                        float progress)
 {
-    const bool changed = !m_hasContent || paused != m_paused ||
-                         finished != m_finished || text != m_text ||
-                         std::fabs(progress - m_progress) > 0.005f;
+    const bool dark = GetThemePalette().dark;
+    if (m_hasContent && paused == m_paused && finished == m_finished &&
+        text == m_text && std::fabs(progress - m_progress) <= 0.005f &&
+        m_opacity == g_settings.opacity && dark == m_dark)
+        return;
+
+    m_hasContent = true;
+    m_opacity = g_settings.opacity;
+    m_dark = dark;
     m_paused = paused;
     m_finished = finished;
     m_text = text;
     m_progress = progress;
-    if (changed && m_visible)
-    {
-        m_hasContent = true;
+    if (m_visible)
         Render();
-    }
-    else if (changed)
-    {
-        m_hasContent = true;
-    }
 }
 
 LRESULT CALLBACK TimerMini::WindowProc(HWND hwnd, UINT message, WPARAM wParam,
@@ -952,6 +932,7 @@ private:
 
     bool EnsureClass();
     void ComputeMetrics();
+    POINT PanelPosition() const;
     void PositionWindow();
     bool EnsureSurfaces();
     void ReleaseSurfaces();
@@ -960,14 +941,17 @@ private:
     void PresentFull();
     void PresentRegion(const RECT& region);
     void UpdateTimeRegion();
-    void UpdateWheelsAndTime(int columnMask);
+    void UpdateWheelRegion(int column);
+    GraphicsState RestoreMaterial(const RECT& region);
 
     void DrawContent(Graphics& graphics);
     void DrawHeader(Graphics& graphics);
     void DrawTabs(Graphics& graphics);
-    void DrawTime(Graphics& graphics);
+    void DrawReadout(Graphics& graphics);
+    void DrawTime(Graphics& graphics, ULONGLONG milliseconds);
     void DrawStatus(Graphics& graphics);
-    void DrawProgress(Graphics& graphics);
+    void DrawProgress(Graphics& graphics, ULONGLONG remaining);
+    void DrawCountdownDetails(Graphics& graphics, ULONGLONG remaining);
     void DrawWheels(Graphics& graphics);
     void DrawWheelColumn(Graphics& graphics, int column);
     void DrawButtons(Graphics& graphics);
@@ -1050,6 +1034,7 @@ private:
     int m_wheelDragColumn = -1;
     int m_wheelDragStartY = 0;
     int m_wheelDragStartValue = 0;
+    bool m_wheelDragged = false;
     bool m_trackingMouse = false;
     bool m_visible = false;
     bool m_stopwatchTimerRunning = false;
@@ -1104,14 +1089,15 @@ RectF TimerWindow::CardRectF() const
 RectF TimerWindow::TimeRectF() const
 {
     const RectF card = CardRectF();
-    return RectF(card.X, card.Y + kTimeTopDip * m_scale, card.Width,
+    const float top = m_tab == Tab::Stopwatch ? 146.0f : kTimeTopDip;
+    return RectF(card.X, card.Y + top * m_scale, card.Width,
                  kTimeHeightDip * m_scale);
 }
 
 RectF TimerWindow::StatusRectF() const
 {
-    const RectF card = CardRectF();
-    return RectF(card.X, card.Y + kStatusTopDip * m_scale, card.Width,
+    const RectF time = TimeRectF();
+    return RectF(time.X, time.Y + (kStatusTopDip - kTimeTopDip) * m_scale, time.Width,
                  kStatusHeightDip * m_scale);
 }
 
@@ -1186,16 +1172,18 @@ RectF TimerWindow::TabRectF(int tab) const
 RECT TimerWindow::TimeRegionPx() const
 {
     const RectF time = TimeRectF();
-    RECT region = {RoundToInt(time.X), RoundToInt(time.Y - 4.0f * m_scale),
+    const REAL bottom = m_tab == Tab::Countdown ? WheelColumnRectF(0).GetBottom()
+                                                : StatusRectF().GetBottom();
+    RECT region = {RoundToInt(time.X), RoundToInt(time.Y - 2.0f * m_scale),
                    RoundToInt(time.X + time.Width),
-                   RoundToInt(time.Y + time.Height + 4.0f * m_scale)};
+                   RoundToInt(bottom + 2.0f * m_scale)};
     return region;
 }
 
 RECT TimerWindow::WheelRegionPx(int column) const
 {
     const RectF wheel = WheelColumnRectF(column);
-    const REAL pad = 6.0f * m_scale;
+    const REAL pad = 1.0f * m_scale;
     RECT region = {RoundToInt(wheel.X - pad), RoundToInt(wheel.Y - pad),
                    RoundToInt(wheel.X + wheel.Width + pad),
                    RoundToInt(wheel.Y + wheel.Height + pad)};
@@ -1489,46 +1477,37 @@ void TimerWindow::PresentRegion(const RECT& region)
     UpdateLayeredWindowIndirect(m_hwnd, &info);
 }
 
+GraphicsState TimerWindow::RestoreMaterial(const RECT& region)
+{
+    const GraphicsState state = m_graphics->Save();
+    m_graphics->SetClip(Rect(region.left, region.top, region.right - region.left,
+                             region.bottom - region.top));
+    // Replace translucent pixels instead of adding another layer on each tick.
+    m_graphics->SetCompositingMode(CompositingModeSourceCopy);
+    m_graphics->DrawImage(m_material, 0, 0, m_widthPx, m_heightPx);
+    m_graphics->SetCompositingMode(CompositingModeSourceOver);
+    return state;
+}
+
 void TimerWindow::UpdateTimeRegion()
 {
     if (m_graphics == nullptr || m_hwnd == nullptr)
         return;
-    RECT region = TimeRegionPx();
-    const GraphicsState state = m_graphics->Save();
-    m_graphics->SetClip(Gdiplus::Rect(region.left, region.top,
-                                      region.right - region.left,
-                                      region.bottom - region.top));
-    m_graphics->DrawImage(m_material, 0, 0, m_widthPx, m_heightPx);
+    const RECT region = TimeRegionPx();
+    const GraphicsState state = RestoreMaterial(region);
+    DrawReadout(*m_graphics);
     m_graphics->Restore(state);
-    DrawTime(*m_graphics);
-    DrawStatus(*m_graphics);
     PresentRegion(region);
 }
 
-void TimerWindow::UpdateWheelsAndTime(int columnMask)
+void TimerWindow::UpdateWheelRegion(int column)
 {
     if (m_graphics == nullptr || m_hwnd == nullptr)
         return;
-    RECT region = TimeRegionPx();
-    for (int column = 0; column < 3; ++column)
-    {
-        if ((columnMask & (1 << column)) == 0)
-            continue;
-        const RECT wheel = WheelRegionPx(column);
-        region.left = std::min(region.left, wheel.left);
-        region.top = std::min(region.top, wheel.top);
-        region.right = std::max(region.right, wheel.right);
-        region.bottom = std::max(region.bottom, wheel.bottom);
-    }
-    const GraphicsState state = m_graphics->Save();
-    m_graphics->SetClip(Gdiplus::Rect(region.left, region.top,
-                                      region.right - region.left,
-                                      region.bottom - region.top));
-    m_graphics->DrawImage(m_material, 0, 0, m_widthPx, m_heightPx);
+    const RECT region = WheelRegionPx(column);
+    const GraphicsState state = RestoreMaterial(region);
+    DrawWheelColumn(*m_graphics, column);
     m_graphics->Restore(state);
-    DrawTime(*m_graphics);
-    DrawStatus(*m_graphics);
-    DrawWheels(*m_graphics);
     PresentRegion(region);
 }
 
@@ -1598,7 +1577,7 @@ void TimerWindow::DrawSymbolButton(Graphics& graphics, const RectF& rect,
     const ThemePalette& palette = GetThemePalette();
     if (hovered || pressed)
     {
-        SolidBrush brush(GdiColor(pressed ? RGB(72, 72, 80) : RGB(56, 56, 64)));
+        SolidBrush brush(GdiColor(palette.islandText, pressed ? 48 : 26));
         graphics.FillEllipse(&brush, rect);
     }
     Font* font = GetFont(std::max(6, RoundToInt(13.5f * m_scale)), true);
@@ -1673,7 +1652,7 @@ void TimerWindow::DrawTabs(Graphics& graphics)
     }
 }
 
-void TimerWindow::DrawTime(Graphics& graphics)
+void TimerWindow::DrawTime(Graphics& graphics, ULONGLONG milliseconds)
 {
     const ThemePalette& palette = GetThemePalette();
     const bool finished = m_tab == Tab::Countdown && m_countdown.finished;
@@ -1688,9 +1667,9 @@ void TimerWindow::DrawTime(Graphics& graphics)
     }
     std::wstring text;
     if (m_tab == Tab::Stopwatch)
-        text = FormatStopwatchPrecise(StopwatchElapsedMs());
+        text = FormatStopwatchPrecise(milliseconds);
     else
-        text = FormatCountdownClock(CountdownDisplayMs());
+        text = FormatCountdownClock(milliseconds);
 
     Font* font = GetFont(std::max(8, RoundToInt(kTimeFontDip * m_scale)), true);
     StringFormat format;
@@ -1699,7 +1678,7 @@ void TimerWindow::DrawTime(Graphics& graphics)
     format.SetFormatFlags(StringFormatFlagsNoWrap);
     const RectF rect = TimeRectF();
     const REAL offset = std::max(1.0f, 1.5f * m_scale);
-    SolidBrush shadow(GdiColor(RGB(0, 0, 0), 90));
+    SolidBrush shadow(GdiColor(RGB(0, 0, 0), palette.dark ? 90 : 24));
     graphics.DrawString(text.c_str(), static_cast<INT>(text.length()), font,
                         RectF(rect.X + offset, rect.Y + offset, rect.Width,
                               rect.Height),
@@ -1742,7 +1721,7 @@ void TimerWindow::DrawStatus(Graphics& graphics)
             color = palette.accent;
         }
         else
-            status = L"滚动滚轮设置时长";
+            status = L"滚动、点击或拖动数字设置时长";
     }
     Font* font = GetFont(std::max(6, RoundToInt(10.5f * m_scale)), false);
     StringFormat format;
@@ -1754,7 +1733,7 @@ void TimerWindow::DrawStatus(Graphics& graphics)
                         StatusRectF(), &format, &brush);
 }
 
-void TimerWindow::DrawProgress(Graphics& graphics)
+void TimerWindow::DrawProgress(Graphics& graphics, ULONGLONG remaining)
 {
     const ThemePalette& palette = GetThemePalette();
     const RectF rect = ProgressRectF();
@@ -1767,7 +1746,6 @@ void TimerWindow::DrawProgress(Graphics& graphics)
     const ULONGLONG duration = m_countdown.durationMs > 0
                                    ? m_countdown.durationMs
                                    : 1ULL;
-    const ULONGLONG remaining = CountdownRemainingMs();
     const float fraction =
         std::max(0.0f, std::min(1.0f,
                                 static_cast<float>(remaining) /
@@ -1786,11 +1764,45 @@ void TimerWindow::DrawProgress(Graphics& graphics)
     }
 }
 
+void TimerWindow::DrawCountdownDetails(Graphics& graphics, ULONGLONG remaining)
+{
+    const auto& palette = GetThemePalette();
+    const RectF bar = ProgressRectF();
+    const REAL height = 76.0f * m_scale;
+    const RectF box(bar.X, CardRectF().Y + 203.0f * m_scale, bar.Width, height);
+    GraphicsPath path;
+    AddRoundedRectPath(path, box, 12.0f * m_scale);
+    SolidBrush surface(GdiColor(palette.islandText, palette.dark ? 16 : 12));
+    graphics.FillPath(&surface, &path);
+    const REAL mid = box.X + box.Width * 0.5f;
+    Pen divider(GdiColor(palette.islandText, 38), m_scale);
+    graphics.DrawLine(&divider, mid, box.Y + height * 0.25f, mid, box.Y + height * 0.75f);
+
+    // Keep elapsed + displayed remaining equal to the configured duration.
+    const ULONGLONG elapsed = m_countdown.durationMs - std::min(remaining, m_countdown.durationMs);
+    const std::wstring values[] = {FormatCountdownClock(m_countdown.durationMs),
+                                   FormatCountdownClock(elapsed / 1000 * 1000)};
+    const wchar_t* labels[] = {L"设定时长", L"已用时间"};
+    StringFormat format;
+    format.SetAlignment(StringAlignmentCenter);
+    format.SetLineAlignment(StringAlignmentCenter);
+    format.SetFormatFlags(StringFormatFlagsNoWrap);
+    SolidBrush muted(GdiColor(palette.islandText, 175));
+    SolidBrush text(GdiColor(palette.islandText));
+    for (int i = 0; i < 2; ++i)
+    {
+        const REAL x = box.X + box.Width * (0.25f + i * 0.5f);
+        graphics.DrawString(labels[i], -1, GetFont(RoundToInt(12 * m_scale), false),
+                            PointF(x, box.Y + height * 0.32f), &format, &muted);
+        graphics.DrawString(values[i].c_str(), -1, GetFont(RoundToInt(19 * m_scale), true),
+                            PointF(x, box.Y + height * 0.65f), &format, &text);
+    }
+}
+
 void TimerWindow::DrawWheelColumn(Graphics& graphics, int column)
 {
     const ThemePalette& palette = GetThemePalette();
     const RectF wheel = WheelColumnRectF(column);
-    const bool editable = WheelsEditable();
     const int range = WheelRange(column);
     const float position = m_wheelPos[column];
     const float rowHeight = kWheelRowHeightDip * m_scale;
@@ -1806,16 +1818,12 @@ void TimerWindow::DrawWheelColumn(Graphics& graphics, int column)
     Region clipRegion(&clipPath);
     graphics.SetClip(&clipRegion);
 
-    // Center selection pill (muted while the countdown is running).
+    // Center selection pill.
     {
         const RectF pill(wheel.X + 4.0f * m_scale,
                          centerY - rowHeight * 0.5f,
                          wheel.Width - 8.0f * m_scale, rowHeight);
-        const COLORREF pillColor =
-            editable ? palette.accent
-                     : BlendColor(palette.islandText, palette.islandBackground,
-                                  135);
-        SolidBrush pillBrush(GdiColor(pillColor, editable ? 46 : 26));
+        SolidBrush pillBrush(GdiColor(palette.accent, 46));
         GraphicsPath pillPath;
         AddRoundedRectPath(pillPath, pill, rowHeight * 0.5f);
         graphics.FillPath(&pillBrush, &pillPath);
@@ -1844,16 +1852,8 @@ void TimerWindow::DrawWheelColumn(Graphics& graphics, int column)
         format.SetAlignment(StringAlignmentCenter);
         format.SetLineAlignment(StringAlignmentCenter);
         format.SetFormatFlags(StringFormatFlagsNoWrap);
-        const COLORREF rowColor =
-            distance < 0.5f
-                ? (editable ? palette.accent
-                            : BlendColor(palette.islandText,
-                                         palette.islandBackground, 110))
-                : palette.islandText;
-        SolidBrush brush(GdiColor(rowColor,
-                                  editable ? alpha
-                                           : static_cast<BYTE>(alpha / 2)));
-        (void)rowColor;
+        const COLORREF rowColor = distance < 0.5f ? palette.accent : palette.islandText;
+        SolidBrush brush(GdiColor(rowColor, alpha));
         wchar_t buffer[8] = {};
         swprintf_s(buffer, L"%02d", value);
         const RectF textRect(wheel.X, y - rowHeight * 0.5f, wheel.Width,
@@ -1877,7 +1877,7 @@ void TimerWindow::DrawWheels(Graphics& graphics)
         format.SetFormatFlags(StringFormatFlagsNoWrap);
         SolidBrush brush(GdiColor(BlendColor(palette.islandText,
                                              palette.islandBackground,
-                                             WheelsEditable() ? 110 : 145)));
+                                             90)));
         graphics.DrawString(labels[column], -1, font, label, &format, &brush);
         DrawWheelColumn(graphics, column);
     }
@@ -1923,17 +1923,27 @@ void TimerWindow::DrawButtons(Graphics& graphics)
              m_hovered == kSecondary, m_pressed == kSecondary, true, 12);
 }
 
+void TimerWindow::DrawReadout(Graphics& graphics)
+{
+    const bool countdown = m_tab == Tab::Countdown;
+    const ULONGLONG ms = countdown ? CountdownDisplayMs() : StopwatchElapsedMs();
+    DrawTime(graphics, ms);
+    DrawStatus(graphics);
+    if (countdown)
+    {
+        DrawProgress(graphics, ms);
+        if (WheelsEditable())
+            DrawWheels(graphics);
+        else
+            DrawCountdownDetails(graphics, ms);
+    }
+}
+
 void TimerWindow::DrawContent(Graphics& graphics)
 {
     DrawHeader(graphics);
     DrawTabs(graphics);
-    DrawTime(graphics);
-    DrawStatus(graphics);
-    if (m_tab == Tab::Countdown)
-    {
-        DrawProgress(graphics);
-        DrawWheels(graphics);
-    }
+    DrawReadout(graphics);
     DrawButtons(graphics);
 }
 
@@ -1963,7 +1973,7 @@ int TimerWindow::HitTest(POINT point) const
                 return kWheelBase + column;
         }
     }
-    if (inside(PrimaryRectF()))
+    if (inside(PrimaryRectF()) && !(WheelsEditable() && m_countdown.durationMs == 0))
         return kPrimary;
     if (inside(SecondaryRectF()))
         return kSecondary;
@@ -1997,11 +2007,8 @@ void TimerWindow::OnLButtonDown(POINT point)
         m_wheelDragColumn = column;
         m_wheelDragStartY = point.y;
         m_wheelDragStartValue = WheelValue(column);
+        m_wheelDragged = false;
         SetCapture(m_hwnd);
-        // Clicking a visible number selects it immediately.
-        const int value = WheelValueUnderPoint(column, point);
-        if (value >= 0)
-            SetWheelValue(column, value);
         return;
     }
     if (hit == kNone)
@@ -2022,6 +2029,8 @@ void TimerWindow::OnMouseMove(POINT point)
         const int rows = RoundToInt(static_cast<float>(m_wheelDragStartY -
                                                        point.y) /
                                     std::max(1.0f, rowHeight));
+        if (rows != 0)
+            m_wheelDragged = true;
         const int range = WheelRange(m_wheelDragColumn);
         const int value = WrapValue(m_wheelDragStartValue + rows, range);
         if (value != WheelValue(m_wheelDragColumn))
@@ -2058,9 +2067,17 @@ void TimerWindow::OnLButtonUp(POINT point)
 {
     if (m_wheelDragColumn >= 0)
     {
+        const int column = m_wheelDragColumn;
+        OnMouseMove(point);
         m_wheelDragColumn = -1;
         if (GetCapture() == m_hwnd)
             ReleaseCapture();
+        if (!m_wheelDragged && HitTest(point) == kWheelBase + column)
+        {
+            const int value = WheelValueUnderPoint(column, point);
+            if (value >= 0)
+                SetWheelValue(column, value);
+        }
         return;
     }
     const int pressed = m_pressed;
@@ -2144,7 +2161,8 @@ void TimerWindow::SetWheelValue(int column, int value)
     m_wheels[column] = wrapped;
     SyncCountdownFromWheels();
     StartWheelAnimation();
-    UpdateWheelsAndTime(1 << column);
+    // The status, progress and Start button also depend on the duration.
+    RenderFull();
 }
 
 void TimerWindow::SyncCountdownFromWheels()
@@ -2189,7 +2207,7 @@ void TimerWindow::StartWheelAnimation()
 void TimerWindow::AnimateWheels()
 {
     bool moving = false;
-    bool changed = false;
+    const bool animate = m_visible && WheelsEditable();
     for (int column = 0; column < 3; ++column)
     {
         const float target = static_cast<float>(m_wheels[column]);
@@ -2199,12 +2217,13 @@ void TimerWindow::AnimateWheels()
             delta -= range;
         if (delta < -range * 0.5f)
             delta += range;
-        if (std::fabs(delta) < 0.02f)
+        if (!animate || std::fabs(delta) < 0.02f)
         {
             if (m_wheelPos[column] != target)
             {
                 m_wheelPos[column] = target;
-                changed = true;
+                if (animate)
+                    UpdateWheelRegion(column);
             }
             continue;
         }
@@ -2214,15 +2233,12 @@ void TimerWindow::AnimateWheels()
         if (m_wheelPos[column] >= range)
             m_wheelPos[column] -= range;
         moving = true;
-        changed = true;
+        UpdateWheelRegion(column);
     }
-    if (changed)
-        UpdateWheelsAndTime(0x7);
     if (!moving && m_wheelAnimRunning)
     {
         KillTimer(m_hwnd, kWheelAnimTimerId);
         m_wheelAnimRunning = false;
-        RenderFull();
     }
 }
 
@@ -2319,6 +2335,11 @@ void TimerWindow::PauseCountdown()
     if (!m_countdown.running)
         return;
     m_countdown.remainingMs = CountdownRemainingMs();
+    if (m_countdown.remainingMs == 0)
+    {
+        CompleteCountdown();
+        return;
+    }
     m_countdown.running = false;
     RenderFull();
     UpdateTimers();
@@ -2354,14 +2375,16 @@ void TimerWindow::CompleteCountdown()
 
 void TimerWindow::UpdateTimers()
 {
-    const bool needStopwatch = m_visible && m_stopwatch.running;
+    const bool needStopwatch =
+        m_visible && m_tab == Tab::Stopwatch && m_stopwatch.running;
     const bool needCountdown =
         m_countdown.running ||
-        (m_visible && m_countdown.finished &&
+        (m_visible && m_tab == Tab::Countdown && m_countdown.finished &&
          NowMs() - m_countdown.finishedTick < kFinishedFlashMs);
+    // A running countdown already polls both minis every 200 ms.
     const bool needMiniPoll =
-        !m_visible && (m_stopwatch.started || m_countdown.started ||
-                       m_countdown.finished);
+        !m_visible && !m_countdown.running &&
+        (m_stopwatch.started || m_countdown.started || m_countdown.finished);
 
     if (needStopwatch && !m_stopwatchTimerRunning)
     {
@@ -2417,40 +2440,24 @@ void TimerWindow::UpdateMinis()
         return;
     }
 
-    const RECT capsule = GetIslandRestingCapsuleRect();
-    const UINT dpi = m_owner != nullptr ? QueryDpi(m_owner) : m_dpi;
-    const float scale = static_cast<float>(dpi == 0 ? 96 : dpi) / 96.0f;
-    // Exactly the notification/recording sub-island circle: diameter = capsule
-    // height, never a hard-coded DIP value.
-    const int diameter =
-        std::max(12, static_cast<int>(capsule.bottom - capsule.top));
-    const int gap = RoundToInt(static_cast<float>(kSubIslandGapDip) * scale);
+    // Use the same edge offsets and recording circle as the rendered island.
+    IslandOverlayState overlays;
+    GetCurrentIslandOverlays(overlays);
+    const float noNotifications[kSubIslandSourceCount] = {};
+    const auto cluster = ComputeIslandClusterGeometry(
+        GetIslandHoverProgress(), GetIslandHideProgress(), noNotifications,
+        -1, false, overlays);
+    const RECT capsule = cluster.capsule;
+    const int diameter = capsule.bottom - capsule.top;
+    const int gap = ScaleDip(kSubIslandGapDip);
     const int count = (stopwatchActive ? 1 : 0) + (countdownActive ? 1 : 0);
     const int totalWidth = count * diameter + (count - 1) * gap;
-    const int capsuleCenterY = (capsule.top + capsule.bottom) / 2;
-
-    HMONITOR monitor = MonitorFromRect(&capsule, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info = {};
-    info.cbSize = sizeof(info);
-    RECT workArea = GetIslandWorkArea();
-    if (monitor != nullptr && GetMonitorInfoW(monitor, &info))
-        workArea = info.rcWork;
-
-    // Horizontal row immediately to the RIGHT of the capsule, centred on it.
-    int pillLeft = capsule.right + gap;
-    int pillTop = capsuleCenterY - diameter / 2;
-    // Clamp the visible circles (not the shadow padding) so the row keeps the
-    // capsule's centre line exactly.
-    if (pillLeft + totalWidth > workArea.right)
-        pillLeft = workArea.right - totalWidth;
-    if (pillLeft < workArea.left)
-        pillLeft = workArea.left;
-    if (pillTop < workArea.top)
-        pillTop = workArea.top;
-    if (pillTop + diameter > workArea.bottom)
-        pillTop = workArea.bottom - diameter;
-
-    int cursorLeft = pillLeft;
+    const RECT workArea = GetIslandWorkArea();
+    int cursorLeft = IsRectEmpty(&cluster.activityCircle)
+                         ? capsule.right + gap : cluster.activityCircle.right + gap;
+    if (cursorLeft + totalWidth > workArea.right)
+        cursorLeft = capsule.left - gap - totalWidth;
+    const int pillTop = capsule.top;
     if (stopwatchActive)
     {
         if (!m_minis[0].Handle())
@@ -2498,7 +2505,7 @@ void TimerWindow::UpdateMinis()
 
 void TimerWindow::OnStopwatchTick()
 {
-    if (!m_stopwatch.running || !m_visible)
+    if (!m_stopwatch.running || !m_visible || m_tab != Tab::Stopwatch)
         return;
     UpdateTimeRegion();
 }
@@ -2512,13 +2519,13 @@ void TimerWindow::OnCountdownTick()
             CompleteCountdown();
             return;
         }
-        if (m_visible)
-            UpdateTimeRegion();
-        else
+        if (!m_visible)
             UpdateMinis();
+        else if (m_tab == Tab::Countdown)
+            UpdateTimeRegion();
         return;
     }
-    if (m_visible && m_countdown.finished &&
+    if (m_visible && m_tab == Tab::Countdown && m_countdown.finished &&
         NowMs() - m_countdown.finishedTick < kFinishedFlashMs)
     {
         UpdateTimeRegion();
@@ -2531,7 +2538,8 @@ void TimerWindow::OnCountdownTick()
 
 void TimerWindow::OnMiniPoll()
 {
-    UpdateMinis();
+    if (m_miniPollTimerRunning)
+        UpdateMinis();
 }
 
 // ---------------------------------------------------------------------------
@@ -2697,21 +2705,14 @@ LRESULT TimerWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 // ---------------------------------------------------------------------------
 // Create / show / hide
 // ---------------------------------------------------------------------------
-void TimerWindow::PositionWindow()
+POINT TimerWindow::PanelPosition() const
 {
-    if (m_hwnd == nullptr)
-        return;
     const RECT capsule = GetIslandRestingCapsuleRect();
     const int gap = RoundToInt(10.0f * m_scale);
     const int shadow = RoundToInt(kShadowDip * m_scale);
     int x = capsule.left + (capsule.right - capsule.left) / 2 - m_widthPx / 2;
     int y = capsule.bottom + gap - shadow;
-    HMONITOR monitor = MonitorFromRect(&capsule, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info = {};
-    info.cbSize = sizeof(info);
-    RECT workArea = GetIslandWorkArea();
-    if (monitor != nullptr && GetMonitorInfoW(monitor, &info))
-        workArea = info.rcWork;
+    const RECT workArea = GetIslandWorkArea();
     if (x + m_widthPx > workArea.right)
         x = workArea.right - m_widthPx;
     if (x < workArea.left)
@@ -2720,7 +2721,15 @@ void TimerWindow::PositionWindow()
         y = capsule.top - m_heightPx - gap + shadow;
     if (y < workArea.top)
         y = workArea.top;
-    SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, 0, 0,
+    return {x, y};
+}
+
+void TimerWindow::PositionWindow()
+{
+    if (m_hwnd == nullptr)
+        return;
+    const POINT position = PanelPosition();
+    SetWindowPos(m_hwnd, HWND_TOPMOST, position.x, position.y, 0, 0,
                  SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
@@ -2732,29 +2741,10 @@ bool TimerWindow::Create(HWND owner)
         return false;
     m_owner = owner;
     ComputeMetrics();
-    const RECT capsule = GetIslandRestingCapsuleRect();
-    const int gap = RoundToInt(10.0f * m_scale);
-    const int shadow = RoundToInt(kShadowDip * m_scale);
-    int x = capsule.left + (capsule.right - capsule.left) / 2 - m_widthPx / 2;
-    int y = capsule.bottom + gap - shadow;
-    HMONITOR monitor = MonitorFromRect(&capsule, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info = {};
-    info.cbSize = sizeof(info);
-    RECT workArea = GetIslandWorkArea();
-    if (monitor != nullptr && GetMonitorInfoW(monitor, &info))
-        workArea = info.rcWork;
-    if (x + m_widthPx > workArea.right)
-        x = workArea.right - m_widthPx;
-    if (x < workArea.left)
-        x = workArea.left;
-    if (y + m_heightPx > workArea.bottom)
-        y = capsule.top - m_heightPx - gap + shadow;
-    if (y < workArea.top)
-        y = workArea.top;
-
+    const POINT position = PanelPosition();
     const HWND hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kTimerWindowClass,
-        L"计时器", WS_POPUP, x, y, m_widthPx, m_heightPx, owner, nullptr,
+        L"计时器", WS_POPUP, position.x, position.y, m_widthPx, m_heightPx, owner, nullptr,
         GetModuleHandleW(nullptr), this);
     if (hwnd == nullptr)
     {
@@ -2767,8 +2757,6 @@ bool TimerWindow::Create(HWND owner)
         m_hwnd = nullptr;
         return false;
     }
-    RenderMaterial();
-    RenderFull();
     return true;
 }
 
@@ -2776,13 +2764,16 @@ void TimerWindow::Show(HWND owner)
 {
     if (!Create(owner))
         return;
+    // The island may have moved or changed theme while the panel was hidden.
+    PositionWindow();
+    RenderMaterial();
+    RenderFull();
     m_visible = true;
     ShowWindow(m_hwnd, SW_SHOW);
     SetForegroundWindow(m_hwnd);
     SetFocus(m_hwnd);
     UpdateTimers();
     UpdateMinis();
-    RenderFull();
 }
 
 void TimerWindow::ShowOnTab(HWND owner, int tab)
@@ -2805,12 +2796,10 @@ void TimerWindow::Hide()
 
 void TimerWindow::Destroy()
 {
+    // WindowProc needs the handle until WM_DESTROY releases GDI resources,
+    // stops the timers and destroys the two sibling mini windows.
     if (m_hwnd != nullptr)
-    {
-        HWND hwnd = m_hwnd;
-        m_hwnd = nullptr;
-        DestroyWindow(hwnd);
-    }
+        DestroyWindow(m_hwnd);
     else
     {
         m_minis[0].Destroy();

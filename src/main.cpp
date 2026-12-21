@@ -46,6 +46,9 @@ bool s_dragging = false;
 bool s_dragMoved = false;
 POINT s_dragStartCursor = {};
 RECT s_dragStartCapsule = {};
+int s_dragStartPosition = ISLAND_POS_CENTER;
+POINT s_dragStartCustom = {};
+bool s_trackingMouse = false;
 bool s_hiddenByFullscreen = false;
 bool s_hiddenByScreensaver = false;
 ULONGLONG s_lastInsideTick = 0;
@@ -169,11 +172,18 @@ void UpdateAutoHideTimerState()
 
 void RevealIsland()
 {
-    if (IsIslandHiddenTarget())
-    {
-        s_hiddenByFullscreen = false;
+    if (!s_hiddenByFullscreen && !IsScreensaverActive() && IsIslandHiddenTarget())
         SetIslandHiddenTarget(false);
-    }
+}
+
+void ClearIslandHover()
+{
+    s_hovering = false;
+    s_hoverLeavePending = false;
+    SetIslandHoverTarget(false);
+    SetFeatureRowVisibleTarget(false);
+    s_hoveredFeatureSlot = -1;
+    SetFeatureRowInfo(kEnabledFeatureSlots, -1);
 }
 
 IslandClusterGeometry CurrentClusterGeometry()
@@ -191,7 +201,7 @@ IslandClusterGeometry CurrentClusterGeometry()
 // --- v5.4 hover feature row / recording circle hit testing -----------------
 int HitTestFeatureSlot(POINT screenPoint)
 {
-    if (GetFeatureRowProgress() < 0.35f)
+    if (s_countdownActive || s_toastVisible || GetFeatureRowProgress() < 0.35f)
         return -1;
     const IslandClusterGeometry geometry = CurrentClusterGeometry();
     for (int i = 0; i < kFeatureSlotCount; ++i)
@@ -295,6 +305,8 @@ void OnLButtonDownOnIsland(POINT cursor)
         s_dragMoved = false;
         s_dragStartCursor = cursor;
         s_dragStartCapsule = GetIslandRestingCapsuleRect();
+        s_dragStartPosition = g_settings.position;
+        s_dragStartCustom = {g_settings.customX, g_settings.customY};
         SetCapture(g_hwnd);
     }
 }
@@ -344,6 +356,8 @@ void OnLButtonUpOnIsland(POINT cursor)
         return;
     }
 
+    if (!s_dragging)
+        return;
     const bool wasMoved = s_dragMoved;
     EndDrag(true);
     if (!wasMoved)
@@ -402,15 +416,11 @@ void EndDrag(bool commit)
         UpdateTrayIcon();
         RefreshSettingsDialog();
     }
-    else if (!commit)
+    else if (!commit && s_dragMoved)
     {
-        g_settings.customX = s_dragStartCapsule.left;
-        g_settings.customY = s_dragStartCapsule.top;
-        if (s_dragStartCapsule.left == -100000)
-        {
-            g_settings.customX = -100000;
-            g_settings.customY = -100000;
-        }
+        g_settings.position = s_dragStartPosition;
+        g_settings.customX = s_dragStartCustom.x;
+        g_settings.customY = s_dragStartCustom.y;
         RenderIslandFrame(true);
     }
 }
@@ -431,15 +441,7 @@ void UpdateHoverLeavePending()
     if (IsPointInHoverKeepZone(cursor))
         return; // the user is still moving between the capsule and the row
 
-    s_hoverLeavePending = false;
-    s_hovering = false;
-    SetIslandHoverTarget(false);
-    SetFeatureRowVisibleTarget(false);
-    if (s_hoveredFeatureSlot >= 0)
-    {
-        s_hoveredFeatureSlot = -1;
-        SetFeatureRowInfo(kEnabledFeatureSlots, -1);
-    }
+    ClearIslandHover();
     InvalidateIslandContent();
     RenderIslandFrame(true);
 }
@@ -459,8 +461,7 @@ void UpdateAutoHide()
         if (!IsIslandHiddenTarget())
         {
             s_hiddenByScreensaver = true;
-            s_hovering = false;
-            SetIslandHoverTarget(false);
+            ClearIslandHover();
             SetIslandHiddenTarget(true);
         }
         return;
@@ -487,13 +488,13 @@ void UpdateAutoHide()
     // the island instead of drawing on top of the game.
     if (g_settings.hideOnFullscreen && gameFullscreen)
     {
+        s_hiddenByFullscreen = true;
         if (!IsIslandHiddenTarget())
         {
-            s_hiddenByFullscreen = true;
-            s_hovering = false;
-            SetIslandHoverTarget(false);
+            ClearIslandHover();
             SetIslandHiddenTarget(true);
         }
+        return;
     }
     else if (s_hiddenByFullscreen)
     {
@@ -515,6 +516,7 @@ void UpdateAutoHide()
     // visible (a running recording must always be reachable).
     if (IsAnySubIslandVisible() || IsRecordingUiActive())
     {
+        RevealIsland();
         s_lastInsideTick = now;
         return;
     }
@@ -532,8 +534,6 @@ void UpdateAutoHide()
         if (inside && !s_hiddenByFullscreen)
         {
             SetIslandHiddenTarget(false);
-            s_hovering = true;
-            SetIslandHoverTarget(true);
             s_lastInsideTick = now;
         }
         return;
@@ -548,10 +548,7 @@ void UpdateAutoHide()
     if (!inside)
     {
         if (s_hovering)
-        {
-            s_hovering = false;
-            SetIslandHoverTarget(false);
-        }
+            ClearIslandHover();
 
         const ULONGLONG delay =
             static_cast<ULONGLONG>(std::max(0, g_settings.hideDelaySeconds)) * 1000ULL;
@@ -772,6 +769,7 @@ void ShowIslandToast(const std::wstring& text, bool error)
 {
     if (g_hwnd == nullptr || text.empty())
         return;
+    RevealIsland();
     SetIslandToast(text, error);
     s_toastVisible = true;
     s_toastDeadlineTick = GetTickCount64() + kToastVisibleMs;
@@ -1074,12 +1072,7 @@ void StartRecordingCountdown(int limitSeconds)
 
     // The dialog just closed; make sure the island is shown unhovered.
     RevealIsland();
-    s_hovering = false;
-    s_hoverLeavePending = false;
-    SetIslandHoverTarget(false);
-    SetFeatureRowVisibleTarget(false);
-    s_hoveredFeatureSlot = -1;
-    SetFeatureRowInfo(kEnabledFeatureSlots, -1);
+    ClearIslandHover();
     InvalidateIslandContent();
     RenderIslandFrame(true);
 }
@@ -1154,12 +1147,7 @@ void OnRecordingDialogAction(int limitSeconds, void* context)
 
 void ShowRecordingFlow()
 {
-    s_hovering = false;
-    s_hoverLeavePending = false;
-    SetIslandHoverTarget(false);
-    SetFeatureRowVisibleTarget(false);
-    s_hoveredFeatureSlot = -1;
-    SetFeatureRowInfo(kEnabledFeatureSlots, -1);
+    ClearIslandHover();
     InvalidateIslandContent();
     RenderIslandFrame(true);
     ShowRecordingConfirmDialog(g_hwnd, &OnRecordingDialogAction, nullptr);
@@ -1170,12 +1158,7 @@ void OnFeatureSlotClicked(int slot)
     if (slot == 2)
     {
         // v5.7: open / focus the timer panel and hide the hover row.
-        s_hovering = false;
-        s_hoverLeavePending = false;
-        SetIslandHoverTarget(false);
-        SetFeatureRowVisibleTarget(false);
-        s_hoveredFeatureSlot = -1;
-        SetFeatureRowInfo(kEnabledFeatureSlots, -1);
+        ClearIslandHover();
         InvalidateIslandContent();
         RenderIslandFrame(true);
         ShowTimerWindow(g_hwnd);
@@ -1607,7 +1590,9 @@ LRESULT CALLBACK IslandWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         if (sub < 0 && !overActivity)
         {
             const IslandClusterGeometry geometry = CurrentClusterGeometry();
-            const int padding = ScaleDip(3);
+            // The soft shadow can receive mouse moves in the gap as well as
+            // WM_MOUSELEAVE. Keep the row open while crossing in either direction.
+            const int padding = ScaleDip(s_hovering ? 6 : 3);
             overMain =
                 PointInRect(InflateRectCopy(geometry.capsule, padding, padding),
                             cursor);
@@ -1631,25 +1616,26 @@ LRESULT CALLBACK IslandWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             SetFeatureRowVisibleTarget(false);
         }
 
-        if (!s_hovering)
+        if (!s_trackingMouse)
         {
             TRACKMOUSEEVENT track = {};
             track.cbSize = sizeof(track);
             track.dwFlags = TME_LEAVE;
             track.hwndTrack = hwnd;
-            TrackMouseEvent(&track);
+            s_trackingMouse = TrackMouseEvent(&track) != FALSE;
         }
         return 0;
     }
 
     case WM_MOUSELEAVE:
     {
+        s_trackingMouse = false;
         if (s_forceHoverRowForTest)
             return 0;
 
         POINT cursor = {};
         GetCursorPos(&cursor);
-        if (IsPointInHoverKeepZone(cursor))
+        if (s_hovering && IsPointInHoverKeepZone(cursor))
         {
             // The fully transparent gap between the capsule and the feature row
             // reports a leave although the user is still interacting with the
@@ -1658,16 +1644,8 @@ LRESULT CALLBACK IslandWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         }
 
-        s_hoverLeavePending = false;
-        s_hovering = false;
-        SetIslandHoverTarget(false);
-        SetFeatureRowVisibleTarget(false);
+        ClearIslandHover();
         SetHoveredSub(-1);
-        if (s_hoveredFeatureSlot >= 0)
-        {
-            s_hoveredFeatureSlot = -1;
-            SetFeatureRowInfo(kEnabledFeatureSlots, -1);
-        }
         if (s_activityHovered)
         {
             s_activityHovered = false;
@@ -1933,10 +1911,8 @@ void ShowNotificationSubIsland(const AppNotification& notification)
                        : 0ULL;
     RefreshSubDismissTimer();
 
-    s_hiddenByFullscreen = false;
-    SetIslandHiddenTarget(false);
-    SetIslandHoverTarget(false);
-    s_hovering = false;
+    RevealIsland();
+    ClearIslandHover();
     InvalidateIslandContent();
     RenderIslandFrame(true);
 }

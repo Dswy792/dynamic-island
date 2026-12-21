@@ -357,6 +357,7 @@ private:
     int m_wheelValues[kWheelColumnCount] = {1, 0, 0};
     int m_activeColumn = 0;
     int m_dragColumn = -1;
+    bool m_dragged = false;
     POINT m_dragStartPoint = {};
     int m_dragStartValue = 0;
 
@@ -1383,6 +1384,8 @@ void RecordingDialog::OnMouseMove(POINT point)
                            step);
             const int value = ClampInt(m_dragStartValue + deltaRows, 0,
                                        kWheelMaxValues[m_dragColumn]);
+            if (deltaRows != 0)
+                m_dragged = true;
             SetWheelValue(m_dragColumn, value);
         }
         return;
@@ -1419,7 +1422,11 @@ void RecordingDialog::OnLButtonDown(POINT point)
     if (column >= 0)
     {
         SetActiveColumn(column);
+        const RectF wheel = WheelColumnRectF(column);
+        if (point.y >= wheel.GetBottom())
+            return; // A unit label selects the column without changing its value.
         m_dragColumn = column;
+        m_dragged = false;
         m_dragStartPoint = point;
         m_dragStartValue = WheelValue(column);
         SetCapture(m_hwnd);
@@ -1446,7 +1453,9 @@ void RecordingDialog::OnLButtonUp(POINT point)
                 (static_cast<float>(m_dragStartPoint.y) -
                  static_cast<float>(point.y)) /
                 step);
-            if (draggedRows == 0)
+            if (!m_dragged && draggedRows == 0 &&
+                WheelColumnRectF(column).Contains(static_cast<REAL>(point.x),
+                                                  static_cast<REAL>(point.y)))
             {
                 const RectF rect = WheelColumnRectF(column);
                 const float centerY = rect.Y + rect.Height * 0.5f;
@@ -1689,6 +1698,7 @@ LRESULT RecordingDialog::HandleMessage(UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_CAPTURECHANGED:
+        m_dragColumn = -1;
         if (m_pressedControl != kCtrlNone)
         {
             m_pressedControl = kCtrlNone;

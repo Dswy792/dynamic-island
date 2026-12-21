@@ -2863,17 +2863,13 @@ void RestOverlay::OnClockTick()
     if (m_fadeActive)
         return; // the progress text is already correct in the first frame
 
-    // Idle-hide the interaction chrome (countdown text + buttons + chooser).
-    // The chooser is closed too: after 1 s without mouse movement only the
-    // background, quote, time and progress bar remain.
-    if (m_controlsVisible &&
+    // Leave enough time to read the duration options and finish a click.
+    if (m_controlsVisible && !m_chooserOpen && m_pressed == 0 &&
         now - m_lastMouseMoveTick >= kControlsIdleHideMs)
     {
         m_controlsVisible = false;
         m_hovered = 0;
-        m_chooserOpen = false;
-        m_chooserHovered = -1;
-        UpdateControlsRegion(true); // include + erase the chooser popup
+        UpdateControlsRegion();
         SetCursor(nullptr);
     }
 

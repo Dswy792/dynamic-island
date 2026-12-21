@@ -11,8 +11,13 @@
     Remove the intermediate build directories before compiling.
 
 .PARAMETER KillRunning
-    Stop a running DynamicIsland.exe before linking (the exe is locked while it
-    is running).
+    Stop the running copy in this directory if it blocks installation.
+
+.PARAMETER SideBySide
+    Write a versioned executable next to the original without stopping it.
+
+.PARAMETER Test
+    Build and run the Win32 regression tests after linking.
 
 .EXAMPLE
     .\build.ps1
@@ -21,14 +26,16 @@
 #>
 param(
     [switch]$Clean,
-    [switch]$KillRunning
+    [switch]$KillRunning,
+    [switch]$SideBySide,
+    [switch]$Test
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  Build Dynamic Island 5.0" -ForegroundColor Cyan
+Write-Host "  Build Dynamic Island" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -117,41 +124,51 @@ Write-Host ""
 # ---------------------------------------------------------------------------
 # Link
 # ---------------------------------------------------------------------------
-if (Test-Path "DynamicIsland.exe") {
-    try {
-        Remove-Item -Path "DynamicIsland.exe" -Force
-    } catch {
-        if ($KillRunning) {
-            Write-Host "Stopping the running DynamicIsland.exe..." -ForegroundColor Yellow
-            Get-Process -Name DynamicIsland -ErrorAction SilentlyContinue | Stop-Process -Force
-            Start-Sleep -Milliseconds 400
-            Remove-Item -Path "DynamicIsland.exe" -Force -ErrorAction SilentlyContinue
-        }
-    }
-    if (Test-Path "DynamicIsland.exe") {
-        Write-Host "ERROR: DynamicIsland.exe is locked. Close the running app" -ForegroundColor Red
-        Write-Host "       or run: .\build.ps1 -KillRunning" -ForegroundColor Red
-        exit 1
-    }
-}
-
+$stagedExe = Join-Path $buildDir "DynamicIsland.exe"
+$targetExe = "DynamicIsland.exe"
 Write-Host "Linking..." -ForegroundColor Green
-$objects = Get-ChildItem -Path $objDir -Filter "*.obj" | ForEach-Object { $_.FullName }
-& link.exe /nologo /OUT:DynamicIsland.exe /SUBSYSTEM:WINDOWS "/ENTRY:wWinMainCRTStartup" `
-    /OPT:REF /OPT:ICF /LTCG $objects $resFile `
-    shell32.lib user32.lib gdi32.lib gdiplus.lib ole32.lib comctl32.lib `
-    dwmapi.lib advapi32.lib windowsapp.lib runtimeobject.lib
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Linking failed." -ForegroundColor Red
-    exit 1
+$objects = $sources | ForEach-Object { Join-Path $objDir ($_.BaseName + ".obj") }
+$libraries = @(
+    "shell32.lib", "user32.lib", "gdi32.lib", "gdiplus.lib", "ole32.lib",
+    "comctl32.lib", "dwmapi.lib", "advapi32.lib", "windowsapp.lib", "runtimeobject.lib"
+)
+& link.exe /nologo "/OUT:$stagedExe" /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup `
+    /OPT:REF /OPT:ICF /LTCG $objects $resFile $libraries
+if ($LASTEXITCODE -ne 0) { throw "Linking failed." }
+
+if ($Test) {
+    $testObject = Join-Path $buildDir "regression.obj"
+    $testExe = Join-Path $buildDir "regression.exe"
+    & cl.exe @commonFlags "/Fo:$testObject" tests\regression.cpp
+    if ($LASTEXITCODE -ne 0) { throw "Test compilation failed." }
+    & link.exe /nologo "/OUT:$testExe" /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup `
+        /OPT:REF /OPT:ICF /LTCG $testObject $objects $resFile $libraries
+    if ($LASTEXITCODE -ne 0) { throw "Test linking failed." }
+    & $testExe
+    if ($LASTEXITCODE -ne 0) { throw "Regression tests failed." }
 }
 
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  SUCCESS! Created: DynamicIsland.exe" -ForegroundColor Green
-Write-Host "========================================" -ForegroundColor Cyan
-$exeSize = [math]::Round((Get-Item "DynamicIsland.exe").Length / 1KB, 1)
-Write-Host "Size    : $exeSize KB" -ForegroundColor Yellow
-Write-Host "Location: $(Join-Path (Get-Location) 'DynamicIsland.exe')" -ForegroundColor Yellow
-Write-Host "Run     : .\DynamicIsland.exe        (settings: .\DynamicIsland.exe --settings)" -ForegroundColor White
-Write-Host ""
+if ($SideBySide) {
+    $version = [version](Get-Item -LiteralPath $stagedExe).VersionInfo.FileVersion
+    $targetExe = "DynamicIsland-$($version.ToString(3)).exe"
+}
+
+# Keep the installed copy intact until linking and optional tests succeed.
+try {
+    Copy-Item -LiteralPath $stagedExe -Destination $targetExe -Force
+} catch {
+    if (!$KillRunning -or $SideBySide -or !(Test-Path -LiteralPath $targetExe)) {
+        Write-Host "Built $stagedExe. If the app is running, try .\build.ps1 -SideBySide." -ForegroundColor Yellow
+        throw
+    }
+    $targetPath = (Resolve-Path -LiteralPath $targetExe).Path
+    Get-Process -Name DynamicIsland -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $targetPath } | Stop-Process -Force
+    Start-Sleep -Milliseconds 400
+    Copy-Item -LiteralPath $stagedExe -Destination $targetExe -Force
+}
+
+$exeSize = [math]::Round((Get-Item -LiteralPath $targetExe).Length / 1KB, 1)
+Write-Host "SUCCESS! Created $targetExe ($exeSize KB)" -ForegroundColor Green
+Write-Host "Location: $(Join-Path (Get-Location) $targetExe)" -ForegroundColor Yellow
+Write-Host "Run     : .\$targetExe        (settings: .\$targetExe --settings)" -ForegroundColor White

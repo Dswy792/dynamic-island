@@ -78,18 +78,6 @@ bool HasCustomPosition()
            g_settings.customY > -32000;
 }
 
-RECT GetMonitorWorkAreaForPoint(POINT point)
-{
-    HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO info = {};
-    info.cbSize = sizeof(info);
-    if (GetMonitorInfoW(monitor, &info))
-        return info.rcWork;
-
-    RECT fallback = {};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &fallback, 0);
-    return fallback;
-}
 } // namespace
 
 void InitIslandLayout(HWND hwnd)
@@ -117,6 +105,14 @@ int ScaleDip(int dip)
 
 RECT GetIslandWorkArea()
 {
+    if (HasCustomPosition())
+    {
+        const POINT point = {g_settings.customX, g_settings.customY};
+        MONITORINFO info = {};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY), &info))
+            return info.rcWork;
+    }
     RECT workArea = {};
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0) ||
         workArea.right <= workArea.left || workArea.bottom <= workArea.top)
@@ -140,16 +136,14 @@ RECT GetIslandRestingCapsuleRect()
     int left = 0;
     int top = 0;
 
+    const RECT workArea = GetIslandWorkArea();
     if (HasCustomPosition())
     {
-        POINT point = {g_settings.customX, g_settings.customY};
-        const RECT workArea = GetMonitorWorkAreaForPoint(point);
         left = ClampValue(g_settings.customX, workArea.left, workArea.right - width);
         top = ClampValue(g_settings.customY, workArea.top, workArea.bottom - height);
     }
     else
     {
-        const RECT workArea = GetIslandWorkArea();
         const int available = workArea.right - workArea.left;
         switch (g_settings.position)
         {
@@ -308,8 +302,11 @@ IslandClusterGeometry ComputeIslandClusterGeometry(
         clusterWidth += gap * activityProgress +
                         static_cast<float>(circleDiameter) * activityProgress;
 
-    const int hiddenDistance = (resting.top - workArea.top) + capsuleHeight +
-                               ScaleDip(kShadowBottomDip) + ScaleDip(4);
+    const int rowHeight = ScaleDip(kFeatureRowHeightDip);
+    const int rowGap = ScaleDip(kFeatureRowGapDip);
+    const bool above = resting.top + hoverHeight + rowGap + rowHeight > workArea.bottom;
+    const int hiddenDistance = (resting.top - workArea.top) + hoverHeight +
+                               rowGap + rowHeight + ScaleDip(kShadowBottomDip);
     const int capsuleTop =
         resting.top - static_cast<int>(std::lround(hiddenDistance * hideProgress));
     const int capsuleCenterY = capsuleTop + capsuleHeight / 2;
@@ -359,9 +356,8 @@ IslandClusterGeometry ComputeIslandClusterGeometry(
     // capsule bottom so nothing jumps while the hover animation plays.
     // -----------------------------------------------------------------------
     const int overlayCentreX = (geometry.capsule.left + geometry.capsule.right) / 2;
-    const int overlayTop =
-        capsuleTop + hoverHeight + ScaleDip(kFeatureRowGapDip);
-    const int rowHeight = ScaleDip(kFeatureRowHeightDip);
+    const int overlayTop = above ? capsuleTop - rowGap - rowHeight
+                                 : capsuleTop + hoverHeight + rowGap;
     const int slotSize = ScaleDip(kFeatureSlotSizeDip);
     const int slotPadding = ScaleDip(kFeatureRowPaddingDip);
     const int enabledSlots =
@@ -409,7 +405,8 @@ IslandClusterGeometry ComputeIslandClusterGeometry(
         const int centerXTooltip = (geometry.subIslands[hoveredSub].left +
                                     geometry.subIslands[hoveredSub].right) / 2;
         const int left = centerXTooltip - tooltipWidth / 2;
-        const int top = geometry.capsule.bottom + ScaleDip(kSubIslandGapDip);
+        const int top = above ? capsuleTop - gap - tooltipHeight
+                              : geometry.capsule.bottom + gap;
         geometry.tooltip = MakeRect(left, top, tooltipWidth, tooltipHeight);
     }
 
@@ -420,7 +417,8 @@ IslandClusterGeometry ComputeIslandClusterGeometry(
         const int tooltipHeight = ScaleDip(kActivityTooltipHeightDip);
         const int centerXTooltip =
             (geometry.activityCircle.left + geometry.activityCircle.right) / 2;
-        const int top = geometry.capsule.bottom + ScaleDip(kSubIslandGapDip);
+        const int top = above ? capsuleTop - gap - tooltipHeight
+                              : geometry.capsule.bottom + gap;
         geometry.activityTooltip = MakeRect(centerXTooltip - tooltipWidth / 2, top,
                                            tooltipWidth, tooltipHeight);
     }
@@ -478,7 +476,7 @@ IslandClusterGeometry ComputeIslandClusterGeometry(
     // -----------------------------------------------------------------------
     RECT window = ShadowBounds(geometry.capsule);
     window = UnionRectCopy(window, ShadowBounds(MakeRect(
-        capsuleCentreX - hoverWidth / 2, capsuleTop, hoverWidth, hoverHeight)));
+        capsuleCentreX + shiftX - hoverWidth / 2, capsuleTop, hoverWidth, hoverHeight)));
     for (int i = 0; i < kSubIslandSourceCount; ++i)
     {
         if (IsEmptyRect(geometry.subIslands[i]))
@@ -530,8 +528,7 @@ RECT GetIslandClusterTriggerRect()
                       ScaleDip(kFeatureRowHeightDip);
 
     const RECT workArea = GetIslandWorkArea();
-    if (trigger.top > workArea.top)
-        trigger.top = workArea.top;
+    trigger.top = workArea.top;
     if (trigger.right > workArea.right)
         trigger.right = workArea.right;
     return trigger;
