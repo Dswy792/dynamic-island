@@ -1,11 +1,25 @@
 #include "panel_ui.h"
 #include "color_util.h"
 #include "theme.h"
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 #include <algorithm>
 #include <cmath>
 
 namespace panelui
 {
+// A GDI window region disables DWM's antialiased clipping. Keep the client
+// opaque up to the edge and let the compositor own the corners and shadow.
+void ApplyFrame(HWND window)
+{
+    const BOOL dark = GetThemePalette().dark;
+    const DWORD corners = 2; // DWMWCP_ROUND
+    const DWORD border = 0xfffffffe; // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(window, 20, &dark, sizeof(dark));
+    DwmSetWindowAttribute(window, 33, &corners, sizeof(corners));
+    DwmSetWindowAttribute(window, 34, &border, sizeof(border));
+}
+
 Palette Colors()
 {
     const auto& t = GetThemePalette();
@@ -185,7 +199,7 @@ struct PromptState
         const int x = std::clamp((anchor.left+anchor.right-w)/2, work.left, work.right-w);
         const int y = std::clamp((anchor.top+anchor.bottom-h)/2, work.top, work.bottom-h);
         SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowRgn(hwnd, CreateRoundRectRgn(0,0,w+1,h+1,Px(40),Px(40)), TRUE);
+        ApplyFrame(hwnd);
         SetWindowTextW(hwnd, title.c_str());
         auto button = [&](int id, const wchar_t* text, int left, int buttonWidth) {
             return CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP |
@@ -202,9 +216,7 @@ struct PromptState
     {
         const auto c = Colors();
         const auto tone = destructive ? c.red : c.mint;
-        const auto edge = BlendColor(c.bg, c.text, 48);
-        Fill(dc, Box(0,0,width,height), edge);
-        Fill(dc, Box(1,1,width-2,height-2), c.bg, Px(19));
+        Fill(dc, Box(0,0,width,height), c.bg);
         Fill(dc, Box(24,22,40,40), BlendColor(c.bg, tone, 36), Px(14));
         Glyph(dc, Box(34,32,20,20), icon, tone);
         Label(dc, Box(75,22,width-96,40), title, Px(18), c.text, true);
@@ -284,6 +296,10 @@ bool Prompt(HWND owner, const std::wstring& title, const std::wstring& body,
 void RefreshPrompts()
 {
     for (auto* state = current; state; state = state->previous)
-        if (state->hwnd) RedrawWindow(state->hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        if (state->hwnd)
+        {
+            ApplyFrame(state->hwnd);
+            RedrawWindow(state->hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
 }
 }

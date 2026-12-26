@@ -1,5 +1,6 @@
 #include "deadlines.h"
 #include "deadline_input.h"
+#include "deadline_picker.h"
 #include "app_state.h"
 #include "layout.h"
 #include "color_util.h"
@@ -12,8 +13,6 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
-#include <uxtheme.h>
-#pragma comment(lib, "uxtheme.lib")
 #include <shlobj.h>
 #include <algorithm>
 #include <cmath>
@@ -619,6 +618,7 @@ void Navigate(Page target)
     scrollHot = false;
     wheelRemainder = 0;
     if (GetCapture() == panel) ReleaseCapture();
+    picker::Close();
     page = target;
     Arrange();
     for (HWND child = GetWindow(panel, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
@@ -990,12 +990,24 @@ LRESULT CALLBACK PickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
 {
     const auto c = Colors();
     const int id = GetDlgCtrlID(hwnd);
-    if (msg == WM_LBUTTONDOWN && id == Due)
+    const bool calendar = id == Due;
+    const bool toggle = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
+        (msg == WM_KEYDOWN && (wp == VK_F4 || wp == VK_SPACE || wp == VK_RETURN)) ||
+        (msg == WM_SYSKEYDOWN && (wp == VK_DOWN || wp == VK_UP));
+    if (toggle || (!calendar && msg == CB_SHOWDROPDOWN))
     {
-        SetFocus(hwnd);
-        SendMessageW(hwnd, WM_KEYDOWN, VK_F4, 0);
-        return 0;
+        if (toggle ? picker::Active(hwnd) : !wp) picker::Close();
+        else
+        {
+            SetFocus(hwnd);
+            picker::Open(hwnd, calendar, scale);
+        }
+        return TRUE;
     }
+    if (!calendar && msg == CB_GETDROPPEDSTATE) return picker::Active(hwnd);
+    if (msg == WM_LBUTTONUP || (msg == WM_CHAR && (wp == VK_SPACE || wp == VK_RETURN))) return 0;
+    if ((msg == WM_KILLFOCUS || msg == WM_CANCELMODE || msg == WM_NCDESTROY) &&
+        picker::Active(hwnd)) picker::Close();
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT)
     {
         PAINTSTRUCT ps{};
@@ -1003,9 +1015,10 @@ LRESULT CALLBACK PickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
         RECT box{};
         GetClientRect(hwnd, &box);
         Fill(dc, box, c.bg);
-        Fill(dc, box, GetFocus() == hwnd ? c.hover : c.surface, Px(12));
+        const bool expanded = picker::Active(hwnd);
+        Fill(dc, box, expanded ? c.active : GetFocus() == hwnd ? c.hover : c.surface, Px(12));
         const int cy = box.bottom / 2;
-        Glyph(dc, {box.right-Px(22),cy-Px(7),box.right-Px(8),cy+Px(7)}, Icon::Down, c.muted);
+        Glyph(dc, {box.right-Px(22),cy-Px(7),box.right-Px(8),cy+Px(7)}, Icon::Down, expanded ? c.mint : c.muted);
         if (id == Due)
         {
             Glyph(dc, {Px(12),cy-Px(9),Px(30),cy+Px(9)}, Icon::Calendar, c.mint);
@@ -1024,13 +1037,6 @@ LRESULT CALLBACK PickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
     return result;
 }
 
-void ThemePicker(HWND picker)
-{
-    COMBOBOXINFO info{sizeof(info)};
-    if (picker && GetComboBoxInfo(picker, &info) && info.hwndList)
-        SetWindowTheme(info.hwndList, GetThemePalette().dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-}
-
 HWND CreatePicker(int id)
 {
     HWND box = CreateWindowExW(0, L"COMBOBOX", L"",
@@ -1038,7 +1044,6 @@ HWND CreatePicker(int id)
         0, 0, Px(100), Px(234), panel,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
     SetWindowSubclass(box, PickerProc, 1, 0);
-    ThemePicker(box);
     SendMessageW(box, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
     return box;
 }
@@ -1336,15 +1341,6 @@ void CreateControls()
     Home();
 }
 
-void UpdateCorners(HWND hwnd)
-{
-    RECT r{};
-    GetClientRect(hwnd, &r);
-    HRGN region = IsZoomed(hwnd) ? nullptr :
-        CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, Px(40), Px(40));
-    if (!SetWindowRgn(hwnd, region, FALSE) && region) DeleteObject(region);
-}
-
 LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -1363,36 +1359,29 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
+    case WM_ENTERSIZEMOVE:
+        picker::Close();
+        break;
     case WM_SIZING:
-        if (!resizing)
-        {
-            // Let DWM clip the live frames. Rebuild the custom region once
-            // at the end, avoiding a non-client redraw on every pixel.
-            resizing = true;
-            SetWindowRgn(hwnd, nullptr, FALSE);
-        }
+        resizing = true;
         return TRUE;
     case WM_EXITSIZEMOVE:
         if (resizing)
         {
             resizing = false;
-            UpdateCorners(hwnd);
             RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
         return 0;
     case WM_SIZE:
     {
+        picker::Close();
         if (wp == SIZE_MINIMIZED || !panel || !Item(Zoom)) return 0;
         const int w = LOWORD(lp), h = HIWORD(lp);
         viewWidth = std::max(width, static_cast<int>(std::lround(w / scale)));
         viewHeight = std::max(height, static_cast<int>(std::lround(h / scale)));
         const bool zoomed = IsZoomed(hwnd);
         if (!zoomed) { normalWidth = viewWidth; normalHeight = viewHeight; }
-        if (!resizing)
-        {
-            Set(Zoom, zoomed ? L"还原" : L"最大化");
-            UpdateCorners(hwnd);
-        }
+        if (!resizing) Set(Zoom, zoomed ? L"还原" : L"最大化");
         Arrange();
         return 0;
     }
@@ -1475,7 +1464,8 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return HTCLIENT;
     }
     case WM_ACTIVATE:
-        if (LOWORD(wp) != WA_INACTIVE) InvalidateRect(hwnd, nullptr, FALSE);
+        if (LOWORD(wp) == WA_INACTIVE) picker::Close();
+        else InvalidateRect(hwnd, nullptr, FALSE);
         break;
     case WM_MEASUREITEM:
         reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = Px(rowHeight);
@@ -1527,6 +1517,7 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        picker::Close();
         KillTimer(hwnd, 1);
         resizing = false;
         job.reset();
@@ -1642,6 +1633,7 @@ bool EnsureClass(const wchar_t* name, WNDPROC proc)
 
 void OpenAlert(int index)
 {
+    picker::Close();
     if (!EnsureClass(alertClass, AlertProc)) return;
     const auto capsule = GetIslandRestingCapsuleRect();
     MONITORINFO info{};
@@ -1704,12 +1696,7 @@ void Show()
         if (!CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_COMPOSITED, panelClass, L"灵动岛  ·  DDL 提醒",
             style, work.left + (w - pw) / 2, work.top + (h - ph) / 2, pw, ph,
             owner, nullptr, GetModuleHandleW(nullptr), nullptr)) return;
-        const BOOL dark = GetThemePalette().dark;
-        const DWORD corners = 2; // DWMWCP_ROUND on Windows 11
-        DwmSetWindowAttribute(panel, 33, &corners, sizeof(corners));
-        const DWORD border = 0xfffffffe; // DWMWA_COLOR_NONE
-        DwmSetWindowAttribute(panel, 34, &border, sizeof(border));
-        DwmSetWindowAttribute(panel, 20, &dark, sizeof(dark));
+        panelui::ApplyFrame(panel);
     }
     ShowWindow(panel, SW_SHOW);
     SetForegroundWindow(panel);
@@ -1721,15 +1708,8 @@ void RefreshTheme()
 {
     if (panel)
     {
-        const BOOL dark = GetThemePalette().dark;
-        DwmSetWindowAttribute(panel, 20, &dark, sizeof(dark));
-        for (int id : {SortPicker, Hour, Minute, Days, Hours, Minutes})
-        {
-            HWND box = Item(id);
-            if (!box) continue;
-            ThemePicker(box);
-            SendMessageW(box, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Px(id == SortPicker ? 30 : 36));
-        }
+        panelui::ApplyFrame(panel);
+        picker::Refresh();
         RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
     if (alert) RedrawWindow(alert, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -1746,15 +1726,9 @@ void Shutdown()
 
 bool FilterMessage(MSG& msg)
 {
+    if (picker::Filter(msg)) return true;
     HWND wnd = alert ? alert : panel;
     if (!wnd || (msg.hwnd != wnd && !IsChild(wnd, msg.hwnd))) return false;
-    if (!alert && msg.message == WM_KEYDOWN)
-    {
-        const auto id = GetDlgCtrlID(msg.hwnd);
-        if ((id == SortPicker || id == Hour || id == Minute || (id >= Days && id <= Minutes)) &&
-            SendMessageW(msg.hwnd, CB_GETDROPPEDSTATE, 0, 0)) return false;
-        if (id == Due && DateTime_GetMonthCal(msg.hwnd)) return false;
-    }
     if (!alert && msg.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000))
     {
         const auto id = GetDlgCtrlID(msg.hwnd);

@@ -9,6 +9,7 @@ struct Palette
     COLORREF bg, surface, hover, text, muted, mint, onMint, active, lilac, purple, peach, red;
 };
 Palette Colors();
+void ApplyFrame(HWND window);
 
 enum class Icon { Calendar, Clock, Bell, Screen, Sparkle, Picture, Plus, Back, Close,
                   Check, Down, Next, Trash, Circle, Undo, Power, Info, Maximize, Restore };

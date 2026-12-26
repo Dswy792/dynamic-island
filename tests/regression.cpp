@@ -331,6 +331,42 @@ void TestDeadlines(HWND owner)
     RefreshTheme();
     Check(visible(101) && visible(102) && !visible(103) && !visible(111) && listCount() == 0,
           "home starts with no editor");
+    auto openPicker = [&](int id) {
+        HWND field = GetDlgItem(panel, id);
+        SendMessageW(field, WM_LBUTTONDOWN, MK_LBUTTON, At(12, 12));
+        SendMessageW(field, WM_LBUTTONUP, 0, At(12, 12));
+        return TestWindow(L"DynamicIslandDeadlinePicker");
+    };
+    auto key = [&](int id, UINT vk) {
+        MSG msg{};
+        msg.hwnd = GetDlgItem(panel, id);
+        msg.message = WM_KEYDOWN;
+        msg.wParam = vk;
+        return FilterMessage(msg);
+    };
+    auto choose = [](HWND popup, int x, int y, int dipWidth = 304) {
+        RECT rect{};
+        GetClientRect(popup, &rect);
+        const auto point = MAKELPARAM(MulDiv(x, rect.right, dipWidth), MulDiv(y, rect.right, dipWidth));
+        SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        SendMessageW(popup, WM_LBUTTONUP, 0, point);
+    };
+    HWND menu = openPicker(90);
+    COMBOBOXINFO info{sizeof(info)};
+    Check(menu && IsWindowVisible(menu) && (GetWindowLongPtrW(menu, GWL_EXSTYLE) & WS_EX_LAYERED) &&
+          GetComboBoxInfo(GetDlgItem(panel, 90), &info) && !IsWindowVisible(info.hwndList),
+          "sort opens the themed menu without a native blue list");
+    choose(menu, 54, 70, 158);
+    Check(!IsWindow(menu) && SendDlgItemMessageW(panel, 90, CB_GETCURSEL, 0, 0) == 1,
+          "clicking a menu item commits the sort mode");
+    menu = openPicker(90);
+    Check(key(90, VK_HOME) && key(90, VK_RETURN) && !IsWindow(menu) &&
+          SendDlgItemMessageW(panel, 90, CB_GETCURSEL, 0, 0) == 0, "keyboard sort selection");
+    menu = openPicker(90);
+    MSG outside{};
+    outside.hwnd = GetDlgItem(panel, 101);
+    outside.message = WM_LBUTTONDOWN;
+    Check(!FilterMessage(outside) && !IsWindow(menu), "outside click dismisses the popup and passes through");
     click(101);
     Check(visible(103) && !visible(101) && !visible(109), "new opens a blank editor");
     SetDlgItemTextW(panel, 103, L"我要手动测试");
@@ -340,6 +376,45 @@ void TestDeadlines(HWND owner)
           SendDlgItemMessageW(panel, 118, CB_GETCOUNT, 0, 0) == 24 &&
           SendDlgItemMessageW(panel, 119, CB_GETCOUNT, 0, 0) == 60,
           "calendar and time dropdowns initialized");
+    const auto originalDate = picked;
+    SYSTEMTIME leap{2028, 1, 0, 31};
+    DateTime_SetSystemtime(GetDlgItem(panel, 104), GDT_VALID, &leap);
+    menu = openPicker(104);
+    Check(menu && !DateTime_GetMonthCal(GetDlgItem(panel, 104)) && key(104, VK_NEXT) &&
+          key(104, VK_RETURN) && !IsWindow(menu) &&
+          DateTime_GetSystemtime(GetDlgItem(panel, 104), &picked) == GDT_VALID &&
+          picked.wYear == 2028 && picked.wMonth == 2 && picked.wDay == 29,
+          "custom calendar moves from January 31 to leap day");
+    menu = openPicker(104);
+    choose(menu, 264, 37);
+    choose(menu, 80, 37);
+    choose(menu, 68, 94);
+    choose(menu, 228, 37);
+    choose(menu, 188, 102);
+    Check(!IsWindow(menu) && DateTime_GetSystemtime(GetDlgItem(panel, 104), &picked) == GDT_VALID &&
+          picked.wYear == 2027 && picked.wMonth == 12 && picked.wDay == 3,
+          "calendar month grid and arrows cross a year boundary");
+    menu = openPicker(104);
+    Check(key(104, VK_RIGHT) && key(104, VK_ESCAPE) && !IsWindow(menu) &&
+          DateTime_GetSystemtime(GetDlgItem(panel, 104), &picked) == GDT_VALID && picked.wDay == 3,
+          "Escape discards the uncommitted date");
+    DateTime_SetSystemtime(GetDlgItem(panel, 104), GDT_VALID, &originalDate);
+    menu = openPicker(119);
+    Check(menu && key(119, VK_HOME) && key(119, VK_DOWN) && key(119, VK_RETURN) &&
+          SendDlgItemMessageW(panel, 119, CB_GETCURSEL, 0, 0) == 1,
+          "themed number menu accepts arrow keys");
+    menu = openPicker(119);
+    SendMessageW(menu, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+    Check(key(119, VK_ESCAPE) && SendDlgItemMessageW(panel, 119, CB_GETCURSEL, 0, 0) == 1,
+          "scrolling a number menu does not commit a value");
+    menu = openPicker(104);
+    choose(menu, 182, 37);
+    SYSTEMTIME current{};
+    GetLocalTime(&current);
+    Check(!IsWindow(menu) && DateTime_GetSystemtime(GetDlgItem(panel, 104), &picked) == GDT_VALID &&
+          picked.wYear == current.wYear && picked.wMonth == current.wMonth && picked.wDay == current.wDay,
+          "today shortcut selects the local calendar day");
+    DateTime_SetSystemtime(GetDlgItem(panel, 104), GDT_VALID, &originalDate);
     select(118, 15);
     select(119, 25);
     click(121); // remove the ordinary 12-hour reminder
@@ -503,7 +578,7 @@ void TestDeadlines(HWND owner)
     SendMessageW(panel, WM_EXITSIZEMOVE, 0, 0);
     HRGN region = CreateRectRgn(0, 0, 0, 0);
     Check((GetWindowLongPtrW(panel, GWL_EXSTYLE) & WS_EX_COMPOSITED) &&
-          GetWindowRgn(panel, region) == COMPLEXREGION, "live resize composites controls and restores corners");
+          GetWindowRgn(panel, region) == ERROR, "live resize leaves corner clipping to the compositor");
     DeleteObject(region);
     const auto large = bounds(100);
     const auto itemHeight = SendMessageW(taskList, LB_GETITEMHEIGHT, 0, 0);
