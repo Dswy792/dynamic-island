@@ -30,6 +30,7 @@ constexpr wchar_t alertClass[] = L"DynamicIslandDeadlineAlert";
 constexpr int width = 448, height = 492;
 enum Control
 {
+    SortPicker = 90, LevelFirst, LevelLast = LevelFirst + 5,
     Zoom = 98, Undo, List, NewTask, Batch, Title, Due, Tomorrow, Notice, Full, SaveTask,
     Complete, Remove, Source, Image, Back, Archive, Import,
     Acknowledge, Finish, Hour, Minute, DayBefore, HalfDayBefore, TwoHoursBefore, HourBefore,
@@ -60,6 +61,10 @@ ULONGLONG clearStatusAt = 0;
 std::wstring path;
 bool readable = true;
 int editing = -1, active = -1;
+int editPriority = defaultPriority;
+SortMode sortMode = SortMode::Balanced;
+Time nextRanking = 0;
+bool resizing = false;
 Time nextEvent = 0;
 enum class Page { Home, Edit, Smart, Offsets };
 constexpr int quick[] = {1440, 720, 120, 60};
@@ -221,17 +226,28 @@ void PaintScrollBar(HDC dc)
 void Arrange()
 {
     const PanelLayout p;
-    auto move = [](int id, RECT r) {
-        MoveWindow(Item(id), r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
-        if (id == Hour || id == Minute || (id >= Days && id <= Minutes))
-            SendMessageW(Item(id), CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Px(36));
+    // Commit one layout before invalidating anything. In particular avoid
+    // synchronously painting a combo box while its neighbours are moving.
+    struct Placement { HWND child; RECT rect; };
+    Placement changes[std::size(presets) + 16 + 20]; // presets, custom offsets and fixed controls
+    int count = 0;
+    auto move = [&](int id, RECT r) {
+        HWND child = Item(id);
+        RECT before{};
+        GetWindowRect(child, &before);
+        MapWindowPoints(nullptr, panel, reinterpret_cast<POINT*>(&before), 2);
+        const bool combo = id == SortPicker || id == Hour || id == Minute || (id >= Days && id <= Minutes);
+        if (before.left == r.left && before.top == r.top && before.right == r.right &&
+            (combo || before.bottom == r.bottom)) return;
+        changes[count++] = {child, r};
     };
     move(Close, Box(viewWidth - 58, 20, 34, 34));
     move(Zoom, Box(viewWidth - 100, 20, 34, 34));
     move(Back, Box(24, 20, 34, 34));
     if (page == Page::Home)
     {
-        move(Archive, Box(viewWidth - 194, 20, 86, 34));
+        move(SortPicker, Box(viewWidth - 252, 20, 85, 156));
+        move(Archive, Box(viewWidth - 166, 20, 64, 34));
         move(Undo, Box(p.left + p.extra + 346, 383 + p.down, 64, 28));
         RECT list = Box(p.left + 24, 69, 400 + p.extra, 4 * rowHeight + p.down);
         // Distribute the spare height between complete cards instead of
@@ -240,30 +256,27 @@ void Arrange()
         const int rows = available / Px(rowHeight);
         const int itemHeight = std::min(255, available / rows);
         list.bottom = list.top + rows * itemHeight;
-        SendMessageW(Item(List), LB_SETITEMHEIGHT, 0, itemHeight);
+        if (SendMessageW(Item(List), LB_GETITEMHEIGHT, 0, 0) != itemHeight)
+            SendMessageW(Item(List), LB_SETITEMHEIGHT, 0, itemHeight);
         move(List, list);
-        const auto bar = CurrentBar();
-        if (bar.first > bar.limit) ScrollTo(bar, bar.limit);
         move(Batch, p.field(24, 424, 194, 44));
         move(NewTask, p.field(230, 424, 194, 44));
     }
     else if (page == Page::Smart)
     {
         move(Source, Box(p.left + 32, 127, 378 + p.extra, 217 + p.down));
-        RECT r{};
-        GetClientRect(Item(Source), &r);
-        InflateRect(&r, -Px(8), -Px(6));
-        SendMessageW(Item(Source), EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&r));
         move(Image, p.field(24, 424, 150, 44));
         move(Import, p.field(186, 424, 238, 44));
     }
     else if (page == Page::Edit)
     {
-        move(Title, Box(p.left + 30, 115 + p.down, 388 + p.extra, 20));
-        move(Tomorrow, Box(p.left + p.extra + 332, 158 + p.down, 92, 31));
-        move(Due, p.field(24, 193, 184, 40));
-        move(Hour, p.field(216, 193, 100, 234));
-        move(Minute, p.field(324, 193, 100, 234));
+        move(Title, Box(p.left + 30, 104 + p.down, 388 + p.extra, 20));
+        move(Tomorrow, Box(p.left + p.extra + 332, 137 + p.down, 92, 29));
+        move(Due, p.field(24, 168, 184, 40));
+        move(Hour, p.field(216, 168, 100, 234));
+        move(Minute, p.field(324, 168, 100, 234));
+        for (int i = 0; i <= 5; ++i)
+            move(LevelFirst + i, p.field(100 + 55 * i, 218, 49, 32));
         for (int i = 0; i < 4; ++i)
             move(DayBefore + i, p.field(100 + (i % 2) * 93, 284 + (i / 2) * 53, 86, 38));
         move(Notice, p.field(286, 284, 138, 38));
@@ -284,7 +297,43 @@ void Arrange()
         move(AddOffset, p.field(328, 344, 96, 40));
         move(ApplyOffsets, p.field(24, 424, 400, 44));
     }
-    RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS;
+    HDWP batch = count ? BeginDeferWindowPos(count) : nullptr;
+    for (int i = 0; batch && i < count; ++i)
+    {
+        const auto& r = changes[i].rect;
+        batch = DeferWindowPos(batch, changes[i].child, nullptr,
+                               r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+    }
+    if (count && (!batch || !EndDeferWindowPos(batch)))
+        for (int i = 0; i < count; ++i)
+        {
+            const auto& r = changes[i].rect;
+            SetWindowPos(changes[i].child, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+        }
+    for (int i = 0; i < count; ++i)
+    {
+        const HWND child = changes[i].child;
+        const int id = GetDlgCtrlID(child);
+        if (id != SortPicker && id != Hour && id != Minute && (id < Days || id > Minutes)) continue;
+        const int wanted = Px(id == SortPicker ? 30 : 36);
+        if (SendMessageW(child, CB_GETITEMHEIGHT, static_cast<WPARAM>(-1), 0) != wanted)
+            SendMessageW(child, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), wanted);
+    }
+    if (page == Page::Home)
+    {
+        const auto bar = CurrentBar();
+        if (bar.first > bar.limit) ScrollTo(bar, bar.limit);
+    }
+    if (page == Page::Smart)
+    {
+        RECT r{};
+        GetClientRect(Item(Source), &r);
+        InflateRect(&r, -Px(8), -Px(6));
+        SendMessageW(Item(Source), EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&r));
+    }
+    RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN |
+                 (resizing ? RDW_UPDATENOW : 0));
 }
 
 bool CanShowUndo()
@@ -302,21 +351,41 @@ void Status(const std::wstring& s = {}, bool error = false)
     InvalidateRect(panel, nullptr, FALSE);
 }
 
-void RefreshList()
+void RefreshList(bool timed = false)
 {
     if (!panel || page != Page::Home) return;
     HWND list = Item(List);
+    const auto now = Now();
+    nextRanking = sortMode == SortMode::Balanced ? now + 30 : 0;
+    std::vector<int> order;
+    for (int i = 0; i < static_cast<int>(tasks.size()); ++i)
+    {
+        if (tasks[i].done != archive) continue;
+        order.push_back(i);
+        if (sortMode == SortMode::Remaining && tasks[i].due >= now &&
+            (!nextRanking || tasks[i].due + 1 < nextRanking))
+            nextRanking = tasks[i].due + 1;
+    }
+    std::stable_sort(order.begin(), order.end(), [now](int a, int b) {
+        return TaskBefore(tasks[a], tasks[b], sortMode, now);
+    });
+    if (timed && SendMessageW(list, LB_GETCOUNT, 0, 0) == static_cast<LRESULT>(order.size()))
+    {
+        size_t i = 0;
+        while (i < order.size() && SendMessageW(list, LB_GETITEMDATA, i, 0) == order[i]) ++i;
+        if (i == order.size()) return;
+    }
     const auto top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+    const auto selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    const auto keep = timed && selected != LB_ERR ? SendMessageW(list, LB_GETITEMDATA, selected, 0) : LB_ERR;
     hotRow = pressedRow = {};
     SendMessageW(list, WM_SETREDRAW, FALSE, 0);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    std::vector<int> order;
-    for (int i = 0; i < static_cast<int>(tasks.size()); ++i)
-        if (tasks[i].done == archive) order.push_back(i);
-    std::stable_sort(order.begin(), order.end(), [](int a, int b) {
-        return tasks[a].due < tasks[b].due;
-    });
-    for (int i : order) SendMessageW(list, LB_ADDSTRING, 0, i);
+    for (int i : order)
+    {
+        const auto row = SendMessageW(list, LB_ADDSTRING, 0, i);
+        if (i == keep) SendMessageW(list, LB_SETCURSEL, row, 0);
+    }
     if (!order.empty() && top > 0)
         SendMessageW(list, LB_SETTOPINDEX, std::min<size_t>(top, order.size() - 1), 0);
     SendMessageW(list, WM_SETREDRAW, TRUE, 0);
@@ -345,7 +414,7 @@ void PaintPanel(HDC dc)
         const auto count = SendMessageW(Item(List), LB_GETCOUNT, 0, 0);
         if (count)
         {
-            RECT badge = Box(archive ? 140 : 161, 25, 43, 24);
+            RECT badge = Box(archive ? 136 : 155, 25, 34, 24);
             Fill(dc, badge, c.surface, Px(12));
             Label(dc, badge, std::to_wstring(count), Px(12), c.muted, true, DT_CENTER);
         }
@@ -363,10 +432,11 @@ void PaintPanel(HDC dc)
     }
     else if (page == Page::Edit)
     {
-        Label(dc, p.field(24, 74, 100, 23), L"事项", Px(13), c.muted);
-        Fill(dc, p.field(24, 103, 400, 44), c.surface, Px(12));
-        Label(dc, p.field(24, 161, 112, 26), L"截止时间", Px(13), c.muted);
-        Label(dc, p.field(24, 251, 100, 24), L"提前提醒", Px(13), c.muted);
+        Label(dc, p.field(24, 66, 100, 22), L"事项", Px(13), c.muted);
+        Fill(dc, p.field(24, 93, 400, 42), c.surface, Px(12));
+        Label(dc, p.field(24, 139, 112, 26), L"截止时间", Px(13), c.muted);
+        Label(dc, p.field(24, 218, 75, 32), L"优先级", Px(13), c.muted);
+        Label(dc, p.field(24, 255, 100, 24), L"提前提醒", Px(13), c.muted);
         Glyph(dc, Box(p.left + 25, 294 + p.down, 18, 18), Icon::Bell, c.mint);
         Glyph(dc, Box(p.left + 25, 347 + p.down, 18, 18), Icon::Screen, c.lilac);
         Label(dc, p.field(50, 284, 52, 38), L"普通", Px(14), c.text);
@@ -416,6 +486,12 @@ std::wstring DisplayDue(Time due)
     return value;
 }
 
+COLORREF PriorityColor(int level, const panelui::Palette& c)
+{
+    return level == 5 ? c.red : level == 4 ? c.peach : level == 3 ? c.mint :
+           level == 2 ? c.lilac : c.muted;
+}
+
 void DrawControl(const DRAWITEMSTRUCT& d)
 {
     const auto c = Colors();
@@ -452,12 +528,29 @@ void DrawControl(const DRAWITEMSTRUCT& d)
             Fill(dc, square(trash, 16), BlendColor(c.surface, c.red, 35), Px(11));
         Glyph(dc, square(trash, 10), Icon::Trash, area == Area::Delete ? c.red : c.muted);
         const LONG left = r.left + Px(actionWidth), right = r.right - Px(actionWidth);
-        Label(dc, {left,cy-Px(23),right,cy+Px(2)}, task.title, Px(15),
+        const auto accent = task.done ? c.muted : PriorityColor(task.priority, c);
+        RECT badge{right-Px(33),cy-Px(10),right,cy+Px(10)};
+        Fill(dc, badge, BlendColor(c.surface, accent, 31), Px(8));
+        Label(dc, badge, L"P" + std::to_wstring(task.priority), Px(11), accent, true, DT_CENTER);
+        Label(dc, {left,cy-Px(23),right-Px(39),cy+Px(2)}, task.title, Px(15),
               task.done ? c.muted : c.text, true);
         const LONG split = left + Px(task.due % 60 ? 146 : 125);
         Label(dc, {left,cy+Px(3),split,cy+Px(23)}, DisplayDue(task.due), Px(12), c.muted);
-        Label(dc, {split+Px(4),cy+Px(3),right,cy+Px(23)},
+        Label(dc, {split+Px(4),cy+Px(3),right-Px(37),cy+Px(23)},
               task.done ? L"已完成" : Remaining(remaining), Px(12), tone);
+        return;
+    }
+    if (id >= LevelFirst && id <= LevelLast)
+    {
+        const int level = static_cast<int>(id) - LevelFirst;
+        const bool selected = editPriority == level;
+        const auto accent = PriorityColor(level, c);
+        const bool over = d.hwndItem == hovered || (d.itemState & (ODS_SELECTED | ODS_FOCUS));
+        Fill(dc, r, c.bg);
+        Fill(dc, r, selected ? BlendColor(c.surface, accent, over ? 85 : 55) :
+                    over ? c.hover : c.surface, Px(11));
+        Label(dc, r, std::to_wstring(level), Px(14), selected ? accent : c.muted, selected, DT_CENTER);
+        if (selected) Glyph(dc, {Px(4),r.bottom/2-Px(6),Px(16),r.bottom/2+Px(6)}, Icon::Check, accent);
         return;
     }
     if (id == Undo)
@@ -534,9 +627,9 @@ void Navigate(Page target)
         bool visible = false;
         switch (page)
         {
-        case Page::Home: visible = id == List || id == NewTask || id == Batch || id == Archive; break;
+        case Page::Home: visible = id == List || id == NewTask || id == Batch || id == Archive || id == SortPicker; break;
         case Page::Edit:
-            visible = id == Back || (id >= Title && id <= SaveTask) ||
+            visible = id == Back || (id >= LevelFirst && id <= LevelLast) || (id >= Title && id <= SaveTask) ||
                 (editing >= 0 && (id == Complete || id == Remove)) ||
                 (id >= Hour && id <= HourBefore);
             break;
@@ -607,6 +700,7 @@ void Editor(int index)
     editing = index;
     const Task blank;
     const Task& t = index < 0 ? blank : tasks[index];
+    editPriority = t.priority;
     Set(Title, t.title);
     SelectDue(t.due);
     ordinary = t.notice;
@@ -780,6 +874,7 @@ void SaveEditor()
 {
     Task t;
     t.title = Text(Title);
+    t.priority = editPriority;
     t.due = SelectedDue();
     // The editor only exposes minutes. Preserve a countdown's seconds
     // when editing the title or reminder settings without changing its time.
@@ -918,7 +1013,7 @@ LRESULT CALLBACK PickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
         }
         box.left += Px(6);
         box.right -= Px(22);
-        Label(dc, box, Text(id), Px(14), c.text, false, DT_CENTER);
+        Label(dc, box, Text(id), Px(id == SortPicker ? 12 : 14), c.text, false, DT_CENTER);
         if (msg == WM_PAINT) EndPaint(hwnd, &ps);
         return 0;
     }
@@ -936,7 +1031,7 @@ void ThemePicker(HWND picker)
         SetWindowTheme(info.hwndList, GetThemePalette().dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
 }
 
-void NumberPicker(int id, int max, const wchar_t* unit)
+HWND CreatePicker(int id)
 {
     HWND box = CreateWindowExW(0, L"COMBOBOX", L"",
         WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
@@ -945,6 +1040,12 @@ void NumberPicker(int id, int max, const wchar_t* unit)
     SetWindowSubclass(box, PickerProc, 1, 0);
     ThemePicker(box);
     SendMessageW(box, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+    return box;
+}
+
+void NumberPicker(int id, int max, const wchar_t* unit)
+{
+    HWND box = CreatePicker(id);
     for (int i = 0; i <= max; ++i)
     {
         const auto label = std::to_wstring(i) + L" " + unit;
@@ -1066,12 +1167,31 @@ void Action(int id, int code)
         InvalidateRect(panel, &bar.track, FALSE);
         return;
     }
+    if (code == CBN_SELCHANGE && id == SortPicker)
+    {
+        const int mode = Selected(id);
+        if (mode >= 0 && mode <= static_cast<int>(SortMode::Remaining))
+        {
+            sortMode = static_cast<SortMode>(mode);
+            SendMessageW(Item(List), LB_SETTOPINDEX, 0, 0);
+            RefreshList();
+        }
+        InvalidateRect(Item(id), nullptr, FALSE);
+        return;
+    }
     if (code == CBN_SELCHANGE && (id == Hour || id == Minute || (id >= Days && id <= Minutes)))
     {
         InvalidateRect(Item(id), nullptr, FALSE);
         return;
     }
     if (code != BN_CLICKED) return;
+    if (id >= LevelFirst && id <= LevelLast)
+    {
+        InvalidateRect(Item(LevelFirst + editPriority), nullptr, FALSE);
+        editPriority = id - LevelFirst;
+        InvalidateRect(Item(id), nullptr, FALSE);
+        return;
+    }
     if (id >= Choice && id - Choice < static_cast<int>(choices.size()))
     {
         Toggle(selection, choices[id - Choice]);
@@ -1176,6 +1296,10 @@ void CreateControls()
     Child(Undo, L"撤回");
     Child(NewTask, L"新建");
     Child(Batch, L"智能整理");
+    HWND sort = CreatePicker(SortPicker);
+    for (const auto name : {L"综合排序", L"优先级", L"截止时间", L"剩余时间"})
+        SendMessageW(sort, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+    SendMessageW(sort, CB_SETCURSEL, static_cast<int>(sortMode), 0);
     Child(Archive, L"已完成");
     Child(Back, L"返回");
     Child(Zoom, L"最大化");
@@ -1195,6 +1319,8 @@ void CreateControls()
     NumberPicker(Hour, 23, L"时");
     NumberPicker(Minute, 59, L"分");
     Child(Tomorrow, L"明天 23:59");
+    for (int i = 0; i <= 5; ++i)
+        Child(LevelFirst + i, (L"优先级 " + std::to_wstring(i)).c_str());
     for (int i = 0; i < 4; ++i)
         Child(DayBefore + i, OffsetLabel(quick[i]).c_str());
     Child(Notice, L"");
@@ -1208,6 +1334,15 @@ void CreateControls()
     Child(Import, L"确认");
     SetTimer(panel, 1, 1000, nullptr);
     Home();
+}
+
+void UpdateCorners(HWND hwnd)
+{
+    RECT r{};
+    GetClientRect(hwnd, &r);
+    HRGN region = IsZoomed(hwnd) ? nullptr :
+        CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, Px(40), Px(40));
+    if (!SetWindowRgn(hwnd, region, FALSE) && region) DeleteObject(region);
 }
 
 LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1228,6 +1363,23 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
+    case WM_SIZING:
+        if (!resizing)
+        {
+            // Let DWM clip the live frames. Rebuild the custom region once
+            // at the end, avoiding a non-client redraw on every pixel.
+            resizing = true;
+            SetWindowRgn(hwnd, nullptr, FALSE);
+        }
+        return TRUE;
+    case WM_EXITSIZEMOVE:
+        if (resizing)
+        {
+            resizing = false;
+            UpdateCorners(hwnd);
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+        return 0;
     case WM_SIZE:
     {
         if (wp == SIZE_MINIMIZED || !panel || !Item(Zoom)) return 0;
@@ -1236,9 +1388,11 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         viewHeight = std::max(height, static_cast<int>(std::lround(h / scale)));
         const bool zoomed = IsZoomed(hwnd);
         if (!zoomed) { normalWidth = viewWidth; normalHeight = viewHeight; }
-        Set(Zoom, zoomed ? L"还原" : L"最大化");
-        HRGN region = zoomed ? nullptr : CreateRoundRectRgn(0, 0, w + 1, h + 1, Px(40), Px(40));
-        if (!SetWindowRgn(hwnd, region, FALSE) && region) DeleteObject(region);
+        if (!resizing)
+        {
+            Set(Zoom, zoomed ? L"还原" : L"最大化");
+            UpdateCorners(hwnd);
+        }
         Arrange();
         return 0;
     }
@@ -1343,6 +1497,8 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         PollJob();
         if (clearStatusAt && GetTickCount64() >= clearStatusAt) Status();
+        if (page == Page::Home && nextRanking && Now() >= nextRanking &&
+            !resizing && !GetCapture() && !alert) RefreshList(true);
         if (page == Page::Home && !archive)
         {
             // Only repaint visible rows when their remaining-time label changes.
@@ -1372,6 +1528,7 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        resizing = false;
         job.reset();
         std::string().swap(attachment);
         panel = nullptr;
@@ -1544,7 +1701,7 @@ void Show()
         viewWidth = std::clamp(normalWidth, width, std::max(width, int((w - 32) / scale)));
         viewHeight = std::clamp(normalHeight, height, std::max(height, int((h - 32) / scale)));
         const int pw = Px(viewWidth), ph = Px(viewHeight);
-        if (!CreateWindowExW(WS_EX_TOOLWINDOW, panelClass, L"灵动岛  ·  DDL 提醒",
+        if (!CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_COMPOSITED, panelClass, L"灵动岛  ·  DDL 提醒",
             style, work.left + (w - pw) / 2, work.top + (h - ph) / 2, pw, ph,
             owner, nullptr, GetModuleHandleW(nullptr), nullptr)) return;
         const BOOL dark = GetThemePalette().dark;
@@ -1566,7 +1723,13 @@ void RefreshTheme()
     {
         const BOOL dark = GetThemePalette().dark;
         DwmSetWindowAttribute(panel, 20, &dark, sizeof(dark));
-        for (int id : {Hour, Minute, Days, Hours, Minutes}) ThemePicker(Item(id));
+        for (int id : {SortPicker, Hour, Minute, Days, Hours, Minutes})
+        {
+            HWND box = Item(id);
+            if (!box) continue;
+            ThemePicker(box);
+            SendMessageW(box, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Px(id == SortPicker ? 30 : 36));
+        }
         RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
     if (alert) RedrawWindow(alert, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -1588,7 +1751,7 @@ bool FilterMessage(MSG& msg)
     if (!alert && msg.message == WM_KEYDOWN)
     {
         const auto id = GetDlgCtrlID(msg.hwnd);
-        if ((id == Hour || id == Minute || (id >= Days && id <= Minutes)) &&
+        if ((id == SortPicker || id == Hour || id == Minute || (id >= Days && id <= Minutes)) &&
             SendMessageW(msg.hwnd, CB_GETDROPPEDSTATE, 0, 0)) return false;
         if (id == Due && DateTime_GetMonthCal(msg.hwnd)) return false;
     }
@@ -1628,7 +1791,7 @@ bool FilterMessage(MSG& msg)
         const int id = GetDlgCtrlID(msg.hwnd);
         if (id == Source && (GetKeyState(VK_CONTROL) & 0x8000)) StartExtract();
         else if (id == Title) SaveEditor();
-        else if (id == Hour || id == Minute || (id >= Days && id <= Minutes))
+        else if (id == SortPicker || id == Hour || id == Minute || (id >= Days && id <= Minutes))
             SendMessageW(msg.hwnd, CB_SHOWDROPDOWN, TRUE, 0);
         else if (id == Due) SendMessageW(msg.hwnd, WM_KEYDOWN, VK_F4, 0);
         else if (id == List) SendMessageW(msg.hwnd, WM_KEYDOWN, VK_RETURN, 0);

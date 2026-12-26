@@ -259,11 +259,36 @@ bool ParseOffsets(std::wstring text, std::vector<int>& minutes)
 
 bool ValidTask(const Task& task)
 {
-    return task.due > 0 && task.due < 265046774400LL && task.delivered >= 0 &&
+    return task.priority >= 0 && task.priority <= 5 &&
+           task.due > 0 && task.due < 265046774400LL && task.delivered >= 0 &&
            task.delivered <= task.due && !Trim(task.title).empty() &&
            task.title.size() <= 150 && task.title.find_first_of(L"\t\r\n") == std::wstring::npos &&
            task.title.find(L'\0') == std::wstring::npos &&
            (!task.notice.empty() || !task.fullscreen.empty());
+}
+
+bool TaskBefore(const Task& a, const Task& b, SortMode mode, Time now)
+{
+    if (mode == SortMode::Balanced)
+    {
+        // Hyperbolic discount: 1.6^priority / (1 + hoursLeft / 6).
+        // Scale by 5^5 and cross multiply for exact ties. ValidTask bounds
+        // the product below 9e15. Overdue items get no extra age bonus.
+        constexpr Time weights[] = {3125, 5000, 8000, 12800, 20480, 32768};
+        const auto delay = [now](Time due) { return 21600 + std::max<Time>(0, due - now); };
+        const auto left = weights[a.priority] * delay(b.due);
+        const auto right = weights[b.priority] * delay(a.due);
+        if (left != right) return left > right;
+    }
+    if (mode == SortMode::Remaining)
+    {
+        // Show live countdowns first, then the most recently missed items.
+        if ((a.due < now) != (b.due < now)) return a.due >= now;
+        if (a.due < now && a.due != b.due) return a.due > b.due;
+    }
+    if (mode == SortMode::Priority && a.priority != b.priority) return a.priority > b.priority;
+    if (a.due != b.due) return a.due < b.due;
+    return a.priority > b.priority;
 }
 
 void Arm(Task& task, Time now)
@@ -294,6 +319,49 @@ Event Pending(const Task& task, Time now)
             }
         }
     return result;
+}
+
+namespace
+{
+int SmartPriority(std::wstring& title)
+{
+    // Both model output ("P5 | title") and an explicit user level take
+    // precedence over lightweight local rules. Never rewrite manual edits.
+    if (title.size() >= 3 && (title.front() == L'P' || title.front() == L'p') &&
+        title[1] >= L'0' && title[1] <= L'5')
+    {
+        const auto sep = title.find_first_not_of(L" \t", 2);
+        if (sep != title.npos && title[sep] == L'|')
+        {
+            const int level = title[1] - L'0';
+            title = Trim(title.substr(sep + 1));
+            return level;
+        }
+    }
+    const auto marker = title.find(L"优先级");
+    if (marker != title.npos)
+    {
+        const auto digit = title.find_first_not_of(L"为是:： ", marker + 3);
+        if (digit != title.npos && title[digit] >= L'0' && title[digit] <= L'5' &&
+            (digit + 1 == title.size() || !iswdigit(title[digit + 1])))
+        {
+            const int level = title[digit] - L'0';
+            title.erase(marker, digit + 1 - marker);
+            return level;
+        }
+    }
+    const auto has = [&](std::initializer_list<const wchar_t*> words) {
+        for (const auto word : words)
+            if (title.find(word) != title.npos) return true;
+        return false;
+    };
+    if (has({L"可忽略", L"有空再", L"可做可不做", L"最低优先"})) return 0;
+    if (has({L"考试", L"期末考", L"期中考", L"答辩", L"面试", L"非常重要", L"紧急", L"最高优先"})) return 5;
+    if (has({L"重要", L"交作业", L"提交作业", L"交报告", L"提交报告", L"缴费", L"复诊", L"报名"})) return 4;
+    if (has({L"睡觉", L"午睡", L"休息", L"放松", L"娱乐"})) return 1;
+    if (has({L"取快递", L"买菜", L"打扫", L"散步", L"洗衣服"})) return 2;
+    return defaultPriority;
+}
 }
 
 bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring& error,
@@ -333,6 +401,7 @@ bool ParseRows(const std::wstring& rows, std::vector<Task>& tasks, std::wstring&
             t.title = Trim(row.substr(16));
             if (!t.title.empty() && t.title.front() == L'|') t.title = Trim(t.title.substr(1));
         }
+        t.priority = SmartPriority(t.title);
         t.title = CleanExtractedTitle(t.title);
         if (!ValidTask(t) || tasks.size() >= maxTasks)
         {
@@ -484,13 +553,13 @@ std::wstring ExtractLocal(const std::wstring& input, Time now)
 bool Save(const std::wstring& path, const std::vector<Task>& tasks)
 {
     if (path.empty() || tasks.size() > maxTasks) return false;
-    std::wstring data = L"\xFEFF" L"DDL1\n";
+    std::wstring data = L"\xFEFF" L"DDL2\n";
     for (const auto& t : tasks)
     {
         if (!ValidTask(t)) return false;
         data += std::to_wstring(t.due) + L"\t" + std::to_wstring(t.delivered) + L"\t" +
                 (t.done ? L"1\t" : L"0\t") + FormatOffsets(t.notice) + L"\t" +
-                FormatOffsets(t.fullscreen) + L"\t" + t.title + L"\n";
+                FormatOffsets(t.fullscreen) + L"\t" + std::to_wstring(t.priority) + L"\t" + t.title + L"\n";
     }
     const std::wstring temp = path + L".tmp";
     HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
@@ -527,7 +596,9 @@ bool Load(const std::wstring& path, std::vector<Task>& tasks)
     if (!ok || data.back() != L'\n') return false;
     std::wistringstream lines(data);
     std::wstring line;
-    if (!std::getline(lines, line) || line != L"\xFEFF" L"DDL1") return false;
+    if (!std::getline(lines, line)) return false;
+    const bool legacy = line == L"\xFEFF" L"DDL1";
+    if (!legacy && line != L"\xFEFF" L"DDL2") return false;
     std::vector<Task> loaded;
     while (std::getline(lines, line))
     {
@@ -536,7 +607,13 @@ bool Load(const std::wstring& path, std::vector<Task>& tasks)
         std::wstring v[6];
         for (auto& item : v)
             if (!std::getline(fields, item, L'\t')) return false;
-        t.title = v[5];
+        if (legacy) t.title = v[5];
+        else
+        {
+            if (v[5].size() != 1 || v[5][0] < L'0' || v[5][0] > L'5' ||
+                !std::getline(fields, t.title, L'\t')) return false;
+            t.priority = v[5][0] - L'0';
+        }
         t.done = v[2] == L"1";
         if (!fields.eof() || !Number(v[0], t.due) || !Number(v[1], t.delivered) ||
             (!t.done && v[2] != L"0") || !ParseOffsets(v[3], t.notice) ||

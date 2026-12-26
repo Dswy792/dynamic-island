@@ -7,6 +7,9 @@
 namespace ddl
 {
 using Time = int64_t; // UTC seconds since the FILETIME epoch
+constexpr int defaultPriority = 3;
+enum class SortMode { Balanced, Priority, Deadline, Remaining };
+
 struct Task
 {
     std::wstring title;
@@ -15,6 +18,7 @@ struct Task
     std::vector<int> fullscreen{120, 60};
     Time delivered = 0;
     bool done = false;
+    int priority = defaultPriority; // 0 (lowest) to 5 (highest)
 };
 
 struct Event
@@ -30,6 +34,7 @@ std::wstring Remaining(Time seconds);
 std::wstring FormatOffsets(const std::vector<int>& minutes);
 bool ParseOffsets(std::wstring text, std::vector<int>& minutes);
 bool ValidTask(const Task& task);
+bool TaskBefore(const Task& a, const Task& b, SortMode mode, Time now);
 void Arm(Task& task, Time now);
 Event Pending(const Task& task, Time now);
 std::wstring ExtractLocal(const std::wstring& input, Time now);

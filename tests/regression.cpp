@@ -118,6 +118,31 @@ void TestDeadlines(HWND owner)
           !ParseTime(L"2026-12-30 24:00"), "local calendar round trip and invalid dates");
     std::wstring error;
     std::vector<Task> rows;
+    Check(ParseRows(ExtractLocal(L"明天上午九点考试，今晚十一点睡觉，后天取快递；两小时后优先级0交报告", now),
+                    rows, error, now) && rows.size() == 4 && rows[0].priority == 5 &&
+          rows[1].priority == 1 && rows[2].priority == 2 && rows[3].priority == 0 &&
+          rows[3].title == L"交报告", "offline priority uses meaning and explicit overrides");
+    Check(ParseRows(L"+45s | P0 | 提醒我看邮件\n2027-02-01 12:00 | P5 | 签约\n+90s | 提交作业",
+                    rows, error, now) && rows.size() == 3 && rows[0].priority == 0 &&
+          rows[0].title == L"看邮件" && rows[1].priority == 5 && rows[1].title == L"签约" &&
+          rows[2].priority == 4, "model priority works with countdowns and legacy responses");
+
+    Task ordinary, exam;
+    ordinary.due = now + 6 * 3600;
+    exam.due = now + 24 * 3600;
+    exam.priority = 5;
+    Check(ordinary.priority == 3 && TaskBefore(exam, ordinary, SortMode::Priority, now) &&
+          TaskBefore(ordinary, exam, SortMode::Deadline, now), "priority and deadline are independent");
+    Check(TaskBefore(exam, ordinary, SortMode::Balanced, now) &&
+          TaskBefore(ordinary, exam, SortMode::Balanced, now + 5 * 3600),
+          "balanced ranking favors priority slightly and lets a close deadline overtake it");
+    Check(TaskBefore(exam, ordinary, SortMode::Remaining, now + 7 * 3600) &&
+          TaskBefore(exam, ordinary, SortMode::Remaining, now + 25 * 3600) &&
+          TaskBefore(ordinary, exam, SortMode::Deadline, now + 25 * 3600),
+          "remaining ranking separates upcoming tasks and orders missed tasks by recency");
+    exam.due = ordinary.due;
+    Check(TaskBefore(exam, ordinary, SortMode::Balanced, now) &&
+          !TaskBefore(exam, exam, SortMode::Balanced, now), "ranking tie is deterministic");
     const auto parsed = ExtractLocal(L"明天下午3点交报告，后天18:30做展示\n下周一交稿", now);
     Check(ParseRows(parsed, rows, error) && rows.size() == 3 &&
           rows[0].due == ParseTime(L"2027-01-01 15:00") && rows[0].title == L"交报告" &&
@@ -220,6 +245,25 @@ void TestDeadlines(HWND owner)
     Check(Pending(t, Now()).fullscreen, "new urgent deadline is not silently skipped");
 
     const auto file = L"builds\\ddl-test-" + std::to_wstring(GetCurrentProcessId()) + L".tsv";
+    const auto legacy = std::wstring(L"\xFEFF" L"DDL1\n") + std::to_wstring(t.due) +
+                        L"\t123\t1\t1440\t60\t考试\n";
+    HANDLE snapshot = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD bytes = 0;
+    Check(snapshot != INVALID_HANDLE_VALUE &&
+          WriteFile(snapshot, legacy.data(), static_cast<DWORD>(legacy.size() * sizeof(wchar_t)),
+                    &bytes, nullptr) && CloseHandle(snapshot) && Load(file, rows) &&
+          rows.size() == 1 && rows[0].priority == 3 && rows[0].delivered == 123 &&
+          rows[0].done && rows[0].title == L"考试", "legacy tasks keep their state and get neutral priority");
+    for (int level = 0; level <= 5; ++level)
+    {
+        rows[0].priority = level;
+        Check(Save(file, rows) && Load(file, rows) && rows.front().priority == level,
+              "priority survives snapshot round trip");
+    }
+    rows[0].priority = 6;
+    Check(!Save(file, rows) && Load(file, rows) && rows.front().priority == 5,
+          "invalid priority cannot overwrite the last good snapshot");
     Check(Save(file, {t}) && Load(file, rows) && rows.size() == 1 &&
           rows[0].title == t.title && rows[0].fullscreen == t.fullscreen,
           "deadline snapshot preserves unicode and offsets");
@@ -310,6 +354,14 @@ void TestDeadlines(HWND owner)
     click(108);
     Check(Load(file, rows) && rows.size() == 1 && rows.front().title == L"我要手动测试" &&
           visible(100) && listCount() == 1 && !visible(103), "manual save returns to pending list");
+    Check(rows.front().priority == 3 && visible(90) && !visible(91) &&
+          SendDlgItemMessageW(panel, 90, CB_GETCOUNT, 0, 0) == 4,
+          "manual priority defaults to three and four sort modes are available");
+    rowClick(0, 0);
+    Check(visible(91) && visible(96) && !visible(90), "priority buttons are available in the editor");
+    click(91);
+    click(108);
+    Check(Load(file, rows) && rows[0].priority == 0, "priority zero can be saved");
     Check(LocalTime(rows[0].due).substr(11) == L"15:25" &&
           rows[0].notice == std::vector<int>{1440} &&
           rows[0].fullscreen == std::vector<int>({120, 60, 45}),
@@ -330,7 +382,7 @@ void TestDeadlines(HWND owner)
     Check(promptCount == 2 && listCount() == 0 && visible(99) && Load(file, rows) && rows.empty(),
           "confirmed row delete persists");
     click(99);
-    Check(Load(file, rows) && rows.size() == 1 && !rows[0].done &&
+    Check(Load(file, rows) && rows.size() == 1 && !rows[0].done && rows[0].priority == 0 &&
           rows[0].fullscreen == std::vector<int>({120, 60, 45}) &&
           LocalTime(rows[0].due).substr(11) == L"15:25",
           "undo deletion preserves time and custom reminders");
@@ -369,6 +421,21 @@ void TestDeadlines(HWND owner)
     Check(Load(file, rows) && rows.size() == 3 && listCount() == 3 && !visible(111) &&
           rows[1].title == L"开会" && rows[2].title == L"交稿",
           "one confirmation extracts, deduplicates and saves multiple tasks");
+    auto changeOrder = [&](int mode) {
+        select(90, mode);
+        SendMessageW(panel, WM_COMMAND, MAKEWPARAM(90, CBN_SELCHANGE),
+                     reinterpret_cast<LPARAM>(GetDlgItem(panel, 90)));
+        for (int i = 1; i < static_cast<int>(rows.size()); ++i)
+        {
+            const auto a = SendDlgItemMessageW(panel, 100, LB_GETITEMDATA, i - 1, 0);
+            const auto b = SendDlgItemMessageW(panel, 100, LB_GETITEMDATA, i, 0);
+            if (a < 0 || b < 0 || a == b ||
+                TaskBefore(rows.at(b), rows.at(a), static_cast<SortMode>(mode), Now())) return false;
+        }
+        return true;
+    };
+    Check(changeOrder(1) && changeOrder(2) && changeOrder(3) && changeOrder(0),
+          "all four ranking options update the real list");
     const auto firstIndex = SendDlgItemMessageW(panel, 100, LB_GETITEMDATA, 0, 0);
     rowClick(0, -1);
     Check(Load(file, rows) && rows[firstIndex].done && listCount() == 2,
@@ -429,7 +496,15 @@ void TestDeadlines(HWND owner)
     SendMessageW(panel, WM_LBUTTONUP, 0, MAKELPARAM(gutter, compact.bottom));
     Check(topRow() == 2 && GetCapture() != panel && listCount() == 6,
           "dragging the thumb reaches the last row without activating it");
+    RECT proposed = original;
+    SendMessageW(panel, WM_SIZING, WMSZ_BOTTOMRIGHT, reinterpret_cast<LPARAM>(&proposed));
+    for (int step = 0; step < 15; ++step) resize(step * 4, step * 3);
     resize(130, rowPixels * 3 + 9);
+    SendMessageW(panel, WM_EXITSIZEMOVE, 0, 0);
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    Check((GetWindowLongPtrW(panel, GWL_EXSTYLE) & WS_EX_COMPOSITED) &&
+          GetWindowRgn(panel, region) == COMPLEXREGION, "live resize composites controls and restores corners");
+    DeleteObject(region);
     const auto large = bounds(100);
     const auto itemHeight = SendMessageW(taskList, LB_GETITEMHEIGHT, 0, 0);
     Check(topRow() == 0 && large.right - large.left > compact.right - compact.left &&
@@ -470,9 +545,10 @@ void TestDeadlines(HWND owner)
     const auto exactDue = rows.back().due;
     SendDlgItemMessageW(panel, 100, LB_SETTOPINDEX, 0, 0);
     rowClick(0, 0);
+    click(96);
     SetDlgItemTextW(panel, 103, L"提交英语作业");
     click(108);
-    Check(Load(file, rows) && rows.back().title == L"提交英语作业" && rows.back().due == exactDue,
+    Check(Load(file, rows) && rows.back().title == L"提交英语作业" && rows.back().due == exactDue && rows.back().priority == 5,
           "editing title keeps exact countdown seconds");
     Shutdown();
     std::printf("DDL private KiB baseline=%zu idle=%zu panel=%zu closed=%zu\n",
