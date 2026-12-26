@@ -561,6 +561,40 @@ void TestDeadlines(HWND owner)
     Check(visible(98) && (GetWindowLongW(panel, GWL_STYLE) & WS_THICKFRAME) &&
           !(GetWindowLongW(taskList, GWL_STYLE) & WS_VSCROLL),
           "resizable panel replaces the native white scrollbar");
+    // The panel must supply a complete frame, including children, without
+    // relying on any pixels left behind by a prior page.
+    auto frameMatches = [&](int id, COLORREF expected) {
+        RECT client{};
+        GetClientRect(panel, &client);
+        HDC screen = GetDC(panel);
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP bitmap = CreateCompatibleBitmap(screen, client.right, client.bottom);
+        ReleaseDC(panel, screen);
+        HGDIOBJ old = SelectObject(dc, bitmap);
+        PatBlt(dc, 0, 0, client.right, client.bottom, BLACKNESS);
+        SendMessageW(panel, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+        const RECT field = bounds(id);
+        const int x = field.left + (field.right - field.left) / 4;
+        const int y = id == 100 ? field.top + rowPixels / 6 : (field.top + field.bottom) / 2;
+        const bool matches = GetPixel(dc, 4, 4) == panelui::Colors().bg && GetPixel(dc, x, y) == expected;
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        return matches;
+    };
+    SendMessageW(taskList, WM_MOUSELEAVE, 0, 0);
+    Check(frameMatches(100, panelui::Colors().surface), "single frame includes the task cards");
+    ValidateRect(panel, nullptr);
+    ValidateRect(taskList, nullptr);
+    SendMessageW(taskList, WM_MOUSEMOVE, 0, MAKELPARAM(ScaleDip(100), rowPixels / 2));
+    RECT dirty{};
+    Check(GetUpdateRect(taskList, &dirty, FALSE) && dirty.bottom <= rowPixels &&
+          !GetUpdateRect(panel, nullptr, FALSE) && frameMatches(100, panelui::Colors().hover),
+          "hover invalidates one row and paints the highlighted card");
+    ValidateRect(taskList, nullptr);
+    SendMessageW(taskList, WM_MOUSEMOVE, 0, MAKELPARAM(ScaleDip(101), rowPixels / 2));
+    Check(!GetUpdateRect(taskList, nullptr, FALSE), "moving within the same row does not repaint");
+    SendMessageW(taskList, WM_MOUSELEAVE, 0, 0);
     SendMessageW(taskList, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA / 2), 0);
     SendMessageW(taskList, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA / 2), 0);
     Check(topRow() == 1, "wheel accumulates small trackpad deltas");
@@ -577,8 +611,8 @@ void TestDeadlines(HWND owner)
     resize(130, rowPixels * 3 + 9);
     SendMessageW(panel, WM_EXITSIZEMOVE, 0, 0);
     HRGN region = CreateRectRgn(0, 0, 0, 0);
-    Check((GetWindowLongPtrW(panel, GWL_EXSTYLE) & WS_EX_COMPOSITED) &&
-          GetWindowRgn(panel, region) == ERROR, "live resize leaves corner clipping to the compositor");
+    Check(GetWindowRgn(panel, region) == ERROR && frameMatches(100, panelui::Colors().surface),
+          "live resize leaves corner clipping to the compositor and preserves the list");
     DeleteObject(region);
     const auto large = bounds(100);
     const auto itemHeight = SendMessageW(taskList, LB_GETITEMHEIGHT, 0, 0);
@@ -586,6 +620,7 @@ void TestDeadlines(HWND owner)
           large.bottom - large.top >= itemHeight * 6 && (large.bottom - large.top) % itemHeight == 0 &&
           bounds(101).top > large.bottom, "resize exposes whole rows and keeps actions below the list");
     click(102);
+    Check(frameMatches(115, panelui::Colors().mint), "fresh smart page frame includes its action button");
     std::wstring smartDraft;
     for (int i = 0; i < 60; ++i) smartDraft += L"待整理的通知\r\n";
     SetDlgItemTextW(panel, 111, smartDraft.c_str());

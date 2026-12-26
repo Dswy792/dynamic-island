@@ -52,6 +52,7 @@ struct RowHit
 {
     int index = -1;
     Area area = Area::None;
+    int row = -1;
 };
 RowHit hotRow, pressedRow;
 constexpr int rowHeight = 76;
@@ -118,6 +119,80 @@ using panelui::Label;
 using panelui::Icon;
 using panelui::Glyph;
 using panelui::Colors;
+
+// Only the UI thread paints. Reuse a small scratch surface across panels,
+// rows and controls. Large maximized frames are released after the blit.
+struct PaintBuffer
+{
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ original = nullptr;
+    int cx = 0, cy = 0;
+    bool busy = false;
+
+    void Reset()
+    {
+        if (original) SelectObject(dc, original);
+        if (bitmap) DeleteObject(bitmap);
+        if (dc) DeleteDC(dc);
+        *this = {};
+    }
+
+    bool Prepare(int w, int h)
+    {
+        if (busy) return false;
+        if (cx >= w && cy >= h) return true;
+        Reset();
+        w = (w + 63) & ~63;
+        h = (h + 63) & ~63;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* pixels = nullptr;
+        dc = CreateCompatibleDC(nullptr);
+        if (dc) bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        if (bitmap) original = SelectObject(dc, bitmap);
+        if (!original) { Reset(); return false; }
+        cx = w;
+        cy = h;
+        return true;
+    }
+
+    template<class Draw> void Paint(HDC target, RECT dirty, Draw draw)
+    {
+        if (!target || IsRectEmpty(&dirty)) return;
+        const int w = dirty.right - dirty.left, h = dirty.bottom - dirty.top;
+        if (target == dc || !Prepare(w, h)) { draw(target); return; }
+        busy = true;
+        const int saved = SaveDC(dc);
+        if (saved)
+        {
+            SetViewportOrgEx(dc, -dirty.left, -dirty.top, nullptr);
+            IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+            draw(dc);
+            if (!BitBlt(target, dirty.left, dirty.top, w, h, dc, dirty.left, dirty.top, SRCCOPY))
+                draw(target);
+            RestoreDC(dc, saved);
+        }
+        else draw(target);
+        busy = false;
+        if (static_cast<long long>(cx) * cy > 1024 * 1024) Reset();
+    }
+};
+PaintBuffer buffer;
+
+void PaintField(HWND hwnd)
+{
+    PAINTSTRUCT ps{};
+    HDC target = BeginPaint(hwnd, &ps);
+    buffer.Paint(target, ps.rcPaint, [&](HDC dc) {
+        SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+    });
+    EndPaint(hwnd, &ps);
+}
 
 HFONT MakeFont(int pixels, bool bold)
 {
@@ -331,8 +406,12 @@ void Arrange()
         InflateRect(&r, -Px(8), -Px(6));
         SendMessageW(Item(Source), EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&r));
     }
-    RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN |
-                 (resizing ? RDW_UPDATENOW : 0));
+    // Let the size loop coalesce geometry changes. The parent draws all
+    // moved controls into the same frame, including the newly exposed area.
+    RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN);
+    if (page == Page::Edit || page == Page::Smart)
+        if (HWND edit = Item(page == Page::Edit ? Title : Source))
+            InvalidateRect(edit, nullptr, FALSE);
 }
 
 bool CanShowUndo()
@@ -346,8 +425,17 @@ void Status(const std::wstring& s = {}, bool error = false)
     warning = error;
     clearStatusAt = page == Page::Home && !s.empty() ? GetTickCount64() + 3500 : 0;
     if (!panel) return;
-    ShowWindow(Item(Undo), CanShowUndo() ? SW_SHOWNA : SW_HIDE);
-    InvalidateRect(panel, nullptr, FALSE);
+    const HWND undo = Item(Undo);
+    if (CanShowUndo() != !!(GetWindowLongPtrW(undo, GWL_STYLE) & WS_VISIBLE))
+        ShowWindow(undo, CanShowUndo() ? SW_SHOWNA : SW_HIDE);
+    const PanelLayout p;
+    const auto footer = Box(p.left + 24, 378 + p.down, 400 + p.extra, 43);
+    InvalidateRect(panel, &footer, FALSE);
+    if (page == Page::Offsets)
+    {
+        const auto count = p.field(300, 72, 124, 24);
+        InvalidateRect(panel, &count, FALSE);
+    }
 }
 
 void RefreshList(bool timed = false)
@@ -389,7 +477,7 @@ void RefreshList(bool timed = false)
         SendMessageW(list, LB_SETTOPINDEX, std::min<size_t>(top, order.size() - 1), 0);
     SendMessageW(list, WM_SETREDRAW, TRUE, 0);
     ShowWindow(list, order.empty() ? SW_HIDE : SW_SHOWNA);
-    InvalidateRect(list, nullptr, TRUE);
+    InvalidateRect(list, nullptr, FALSE);
     InvalidateRect(panel, nullptr, FALSE);
 }
 
@@ -612,6 +700,40 @@ void DrawControl(const DRAWITEMSTRUCT& d)
     Label(dc, r, caption, static_cast<int>(size * factor), color, primary || id == Batch, DT_CENTER);
 }
 
+// Paint the visible controls at their final positions before exposing the
+// background. Do not consume pending input paints (caret, IME, selection).
+void PaintFrame(HDC dc, const RECT& dirty, bool validateChildren = false)
+{
+    // The home scrollbar lies entirely in the plain gutter.
+    const auto track = CurrentBar().track;
+    if (page == Page::Home && dirty.left >= track.left && dirty.right <= track.right &&
+        dirty.top >= track.top && dirty.bottom <= track.bottom)
+    {
+        Fill(dc, dirty, Colors().bg);
+        PaintScrollBar(dc);
+        return;
+    }
+    PaintPanel(dc);
+    PaintScrollBar(dc);
+    for (HWND child = GetWindow(panel, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+    {
+        if (!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)) continue;
+        RECT r{}, clipped{};
+        GetWindowRect(child, &r);
+        MapWindowPoints(nullptr, panel, reinterpret_cast<POINT*>(&r), 2);
+        if (!IntersectRect(&clipped, &r, &dirty)) continue;
+        const int saved = SaveDC(dc);
+        if (!saved) continue;
+        IntersectClipRect(dc, clipped.left, clipped.top, clipped.right, clipped.bottom);
+        OffsetViewportOrgEx(dc, r.left, r.top, nullptr);
+        SendMessageW(child, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND);
+        RestoreDC(dc, saved);
+        const int id = GetDlgCtrlID(child);
+        if (validateChildren && id != Title && id != Source && EqualRect(&clipped, &r))
+            ValidateRect(child, nullptr);
+    }
+}
+
 void Navigate(Page target)
 {
     dragOffset = -1;
@@ -620,7 +742,10 @@ void Navigate(Page target)
     if (GetCapture() == panel) ReleaseCapture();
     picker::Close();
     page = target;
-    Arrange();
+    // Batch visibility, too. ShowWindow on each field exposes the previous
+    // page one control at a time and may synchronously repaint its siblings.
+    HDWP batch = BeginDeferWindowPos(32);
+    std::vector<std::pair<HWND, UINT>> changes;
     for (HWND child = GetWindow(panel, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
     {
         const int id = GetDlgCtrlID(child);
@@ -636,8 +761,17 @@ void Navigate(Page target)
         case Page::Smart: visible = id == Back || id == Source || id == Image || id == Import; break;
         case Page::Offsets: visible = id == Back || id >= Days; break;
         }
-        ShowWindow(child, (visible || id == Close || id == Zoom) ? SW_SHOWNA : SW_HIDE);
+        visible = visible || id == Close || id == Zoom;
+        if (visible == !!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)) continue;
+        const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                           SWP_NOREDRAW | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        changes.emplace_back(child, flags);
+        if (batch) batch = DeferWindowPos(batch, child, nullptr, 0, 0, 0, 0, flags);
     }
+    if (!batch || !EndDeferWindowPos(batch))
+        for (auto [child, flags] : changes)
+            SetWindowPos(child, nullptr, 0, 0, 0, 0, flags);
+    Arrange();
     Status();
 }
 
@@ -803,22 +937,43 @@ RowHit HitRow(HWND list, LPARAM point)
     const int index = static_cast<int>(SendMessageW(list, LB_GETITEMDATA, row, 0));
     if (index < 0 || index >= static_cast<int>(tasks.size())) return {};
     return {index, pt.x < r.left + Px(actionWidth) ? Area::Check :
-                   pt.x >= r.right - Px(actionWidth) ? Area::Delete : Area::Body};
+                   pt.x >= r.right - Px(actionWidth) ? Area::Delete : Area::Body, row};
+}
+
+void UpdateHotRow(HWND list, RowHit hit)
+{
+    if (hit.index == hotRow.index && hit.area == hotRow.area) return;
+    for (int row : {hotRow.row, hit.row})
+    {
+        RECT r{};
+        if (row >= 0 && SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&r)) != LB_ERR)
+            InvalidateRect(list, &r, FALSE);
+    }
+    hotRow = hit;
 }
 
 LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
 {
     switch (msg)
     {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: PaintField(hwnd); return 0;
+    case WM_PRINTCLIENT:
+    {
+        auto dc = reinterpret_cast<HDC>(wp);
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        Fill(dc, r, Colors().bg);
+        return DefSubclassProc(hwnd, msg, wp, PRF_CLIENT);
+    }
     case WM_MOUSEMOVE:
     {
         const auto hit = HitRow(hwnd, lp);
         if (hit.index != hotRow.index || hit.area != hotRow.area)
         {
-            hotRow = hit;
+            UpdateHotRow(hwnd, hit);
             TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tracking);
-            InvalidateRect(hwnd, nullptr, FALSE);
         }
         if (hit.index >= 0) SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return 0;
@@ -827,15 +982,14 @@ LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
     case LB_SETTOPINDEX:
     case WM_VSCROLL:
     {
-        hotRow = {};
+        UpdateHotRow(hwnd, {});
         const auto result = DefSubclassProc(hwnd, msg, wp, lp);
         const auto bar = CurrentBar();
         InvalidateRect(panel, &bar.track, FALSE);
         return result;
     }
     case WM_MOUSELEAVE:
-        hotRow = {};
-        InvalidateRect(hwnd, nullptr, FALSE);
+        UpdateHotRow(hwnd, {});
         break;
     case WM_LBUTTONDOWN:
         pressedRow = HitRow(hwnd, lp);
@@ -864,8 +1018,11 @@ LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
             else ChangeTask(index, wp == VK_DELETE);
             return 0;
         }
-        InvalidateRect(panel, nullptr, FALSE);
-        break;
+        const auto first = SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
+        const auto result = DefSubclassProc(hwnd, msg, wp, lp);
+        const auto bar = CurrentBar();
+        if (bar.first != first) InvalidateRect(panel, &bar.track, FALSE);
+        return result;
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
@@ -1008,10 +1165,11 @@ LRESULT CALLBACK PickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
     if (msg == WM_LBUTTONUP || (msg == WM_CHAR && (wp == VK_SPACE || wp == VK_RETURN))) return 0;
     if ((msg == WM_KILLFOCUS || msg == WM_CANCELMODE || msg == WM_NCDESTROY) &&
         picker::Active(hwnd)) picker::Close();
-    if (msg == WM_PAINT || msg == WM_PRINTCLIENT)
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) { PaintField(hwnd); return 0; }
+    if (msg == WM_PRINTCLIENT)
     {
-        PAINTSTRUCT ps{};
-        HDC dc = msg == WM_PAINT ? BeginPaint(hwnd, &ps) : reinterpret_cast<HDC>(wp);
+        HDC dc = reinterpret_cast<HDC>(wp);
         RECT box{};
         GetClientRect(hwnd, &box);
         Fill(dc, box, c.bg);
@@ -1027,7 +1185,6 @@ LRESULT CALLBACK PickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
         box.left += Px(6);
         box.right -= Px(22);
         Label(dc, box, Text(id), Px(id == SortPicker ? 12 : 14), c.text, false, DT_CENTER);
-        if (msg == WM_PAINT) EndPaint(hwnd, &ps);
         return 0;
     }
     const auto result = DefSubclassProc(hwnd, msg, wp, lp);
@@ -1243,6 +1400,7 @@ void Action(int id, int code)
 
 LRESULT CALLBACK HoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
 {
+    if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_MOUSEMOVE && hovered != hwnd)
     {
         TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
@@ -1369,7 +1527,7 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (resizing)
         {
             resizing = false;
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_SIZE:
@@ -1393,18 +1551,35 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CreateControls();
         return 0;
     case WM_ERASEBKGND: return 1;
+    case WM_PRINTCLIENT:
+    {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        buffer.Paint(reinterpret_cast<HDC>(wp), client, [&](HDC frame) { PaintFrame(frame, client); });
+        return 0;
+    }
     case WM_PAINT:
     {
         PAINTSTRUCT ps{};
         auto dc = BeginPaint(hwnd, &ps);
-        PaintPanel(dc);
-        PaintScrollBar(dc);
+        // A nonrectangular update can leave unpainted holes inside rcPaint.
+        // Never validate a child behind such a hole.
+        RECT clip{};
+        const bool solid = GetClipBox(dc, &clip) == SIMPLEREGION && EqualRect(&clip, &ps.rcPaint);
+        buffer.Paint(dc, ps.rcPaint, [&](HDC frame) { PaintFrame(frame, ps.rcPaint, solid); });
         EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_DRAWITEM:
-        DrawControl(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
+    {
+        auto item = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        if (RectVisible(item.hDC, &item.rcItem))
+            buffer.Paint(item.hDC, item.rcItem, [&](HDC dc) {
+                item.hDC = dc;
+                DrawControl(item);
+            });
         return TRUE;
+    }
     case WM_MOUSEWHEEL:
         if (page == Page::Home || page == Page::Smart) { ScrollWheel(wp); return 0; }
         break;
@@ -1437,10 +1612,14 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     case WM_MOUSELEAVE:
     case WM_CAPTURECHANGED:
+    {
+        if (msg == WM_MOUSELEAVE ? !scrollHot : dragOffset < 0) break;
         if (msg == WM_MOUSELEAVE) scrollHot = false;
         else dragOffset = -1;
-        InvalidateRect(hwnd, nullptr, FALSE);
+        const auto bar = CurrentBar();
+        InvalidateRect(hwnd, &bar.track, FALSE);
         break;
+    }
     case WM_NCHITTEST:
     {
         POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
@@ -1465,7 +1644,6 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) picker::Close();
-        else InvalidateRect(hwnd, nullptr, FALSE);
         break;
     case WM_MEASUREITEM:
         reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = Px(rowHeight);
@@ -1526,6 +1704,7 @@ LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         editing = -1;
         break;
     case WM_NCDESTROY:
+        buffer.Reset();
         DeleteObject(font);
         font = nullptr;
         hovered = nullptr;
@@ -1689,11 +1868,11 @@ void Show()
         const auto work = GetIslandWorkArea();
         const int w = work.right - work.left, h = work.bottom - work.top;
         scale = std::min({GetIslandDpi() / 96.f, (w - 32) / float(width), (h - 90) / float(height)});
-        const DWORD style = WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN | WS_THICKFRAME | WS_MAXIMIZEBOX;
+        const DWORD style = WS_POPUP | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX;
         viewWidth = std::clamp(normalWidth, width, std::max(width, int((w - 32) / scale)));
         viewHeight = std::clamp(normalHeight, height, std::max(height, int((h - 32) / scale)));
         const int pw = Px(viewWidth), ph = Px(viewHeight);
-        if (!CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_COMPOSITED, panelClass, L"灵动岛  ·  DDL 提醒",
+        if (!CreateWindowExW(WS_EX_TOOLWINDOW, panelClass, L"灵动岛  ·  DDL 提醒",
             style, work.left + (w - pw) / 2, work.top + (h - ph) / 2, pw, ph,
             owner, nullptr, GetModuleHandleW(nullptr), nullptr)) return;
         panelui::ApplyFrame(panel);
